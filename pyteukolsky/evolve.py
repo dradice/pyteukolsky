@@ -70,6 +70,9 @@ class SnapshotWriter:
       <path>_psi.npy   -- disk-backed array, shape (n_snap, n_mu, n_r)
       <path>_meta.npz  -- times_snap, r_grid, mu_grid, n_snap, and any
                            provenance passed to close()
+    plus, if save_v=True, a third with the same shape/dtype as _psi.npy:
+      <path>_v.npy     -- v = d_t psi at the same times (the solver's own
+                           second state variable, not a finite difference)
 
     Usage
     -----
@@ -81,7 +84,7 @@ class SnapshotWriter:
     """
 
     def __init__(self, path, grid, n_snap, interior_only=True,
-                 r_save_max=None, dtype=np.complex64):
+                 r_save_max=None, dtype=np.complex64, save_v=False):
         g = self.grid = grid
         if interior_only:
             mu0, mu1 = g.ghost, g.ghost + g.Nmu
@@ -105,6 +108,10 @@ class SnapshotWriter:
         self._psi_path = path + "_psi.npy"
         self.psi = np.lib.format.open_memmap(
             self._psi_path, mode="w+", dtype=dtype, shape=shape)
+        self._v_path = path + "_v.npy" if save_v else None
+        self.v = (np.lib.format.open_memmap(
+            self._v_path, mode="w+", dtype=dtype, shape=shape)
+            if save_v else None)
         self.times = np.empty(self.n_snap, dtype=float)
         self._i = 0
 
@@ -114,10 +121,11 @@ class SnapshotWriter:
         (t_final, dt, snapshot_every) -- use this to size n_snap up front."""
         return n_evolve_steps(t_final, dt, t0) // snapshot_every
 
-    def write(self, t, psi_full):
-        """Write one snapshot slice of the full-grid psi array. Must be
-        called at most n_snap times (evolve() enforces this by construction
-        when n_snap comes from count_snapshots)."""
+    def write(self, t, psi_full, v_full=None):
+        """Write one snapshot slice of the full-grid psi array (and of v,
+        if this writer was created with save_v=True). Must be called at
+        most n_snap times (evolve() enforces this by construction when
+        n_snap comes from count_snapshots)."""
         if self._i >= self.n_snap:
             raise IndexError(
                 f"SnapshotWriter received more than the preallocated "
@@ -126,12 +134,19 @@ class SnapshotWriter:
                 f"snapshot_every)."
             )
         self.psi[self._i] = psi_full[self.mu_sl, self.r_sl].astype(self.dtype)
+        if self.v is not None:
+            if v_full is None:
+                raise ValueError("SnapshotWriter(save_v=True).write() "
+                                 "needs v_full")
+            self.v[self._i] = v_full[self.mu_sl, self.r_sl].astype(self.dtype)
         self.times[self._i] = t
         self._i += 1
 
     def close(self, provenance=None):
         """Flush the memmap and write the companion metadata .npz."""
         self.psi.flush()
+        if self.v is not None:
+            self.v.flush()
         g = self.grid
         meta = dict(
             times_snap=self.times[:self._i],
@@ -140,6 +155,8 @@ class SnapshotWriter:
             n_snap=np.array(self._i),
             psi_path=os.path.basename(self._psi_path),
         )
+        if self._v_path is not None:
+            meta["v_path"] = os.path.basename(self._v_path)
         if provenance:
             meta.update(provenance)
         np.savez(self.path + "_meta.npz", **meta)
@@ -163,6 +180,7 @@ class Evolution:
         self._detectors = []   # list of (r_ext, abs_i0, abs_i1, w0, w1)
         self.times     = np.array([], dtype=float)
         self.waveforms = {}    # {r_ext: ndarray shape (Nt, Nmu)} after evolve()
+        self.waveforms_v = {}  # same, for v = d_t psi at the detectors
         self.snapshots = []    # list of (t, psi_copy) if snapshot_every is used
 
     # ------------------------------------------------------------------
@@ -244,6 +262,7 @@ class Evolution:
         w0 = 1.0 - w1
         self._detectors.append((r_extract, g.ghost + i0, g.ghost + i1, w0, w1))
         self.waveforms[r_extract] = np.empty((0, g.Nmu), dtype=complex)
+        self.waveforms_v[r_extract] = np.empty((0, g.Nmu), dtype=complex)
 
     # ------------------------------------------------------------------
     # CFL time step
@@ -333,8 +352,9 @@ class Evolution:
             None (default), behaviour is unchanged: snapshots accumulate
             in self.snapshots as before.
 
-        After returning, results are in self.times (shape (Nt,)) and
-        self.waveforms ({r_ext: array shape (Nt, Nmu)}).
+        After returning, results are in self.times (shape (Nt,)),
+        self.waveforms ({r_ext: array shape (Nt, Nmu)}), and
+        self.waveforms_v (same layout, for v = d_t psi).
         """
         if dt is None:
             dt = self.cfl_dt(cfl)
@@ -350,6 +370,7 @@ class Evolution:
 
         t_list = []
         w_lists = {r: [] for r, *_ in self._detectors}
+        wv_lists = {r: [] for r, *_ in self._detectors}
 
         step_count = 0
         while self.t < t_final - 1e-12 * dt:
@@ -363,10 +384,12 @@ class Evolution:
                     psi_mu = (w0 * self.psi[mu_sl, ai0]
                             + w1 * self.psi[mu_sl, ai1])
                     w_lists[r_ext].append(psi_mu.copy())
+                    wv_lists[r_ext].append(w0 * self.v[mu_sl, ai0]
+                                         + w1 * self.v[mu_sl, ai1])
 
             if snapshot_every is not None and step_count % snapshot_every == 0:
                 if snapshot_writer is not None:
-                    snapshot_writer.write(self.t, self.psi)
+                    snapshot_writer.write(self.t, self.psi, self.v)
                 else:
                     self.snapshots.append((self.t, self.psi.copy()))
 
@@ -378,8 +401,10 @@ class Evolution:
             lst = w_lists[r_ext]
             if lst:
                 self.waveforms[r_ext] = np.array(lst)      # (Nt, Nmu)
+                self.waveforms_v[r_ext] = np.array(wv_lists[r_ext])
             else:
                 self.waveforms[r_ext] = np.empty((0, g.Nmu), dtype=complex)
+                self.waveforms_v[r_ext] = np.empty((0, g.Nmu), dtype=complex)
 
     # ------------------------------------------------------------------
     # Provenance

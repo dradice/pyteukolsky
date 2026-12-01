@@ -606,6 +606,57 @@ def test_snapshot_writer_matches_ram_values():
         assert np.allclose(psi_arr[k], expected, rtol=1e-6, atol=1e-6)
 
 
+def test_snapshot_writer_save_v():
+    """save_v=True streams v = d_t psi alongside psi: same shape, values
+    equal to the interior of evo.v at each snapshot, and v_path recorded in
+    the meta file. Without save_v no _v.npy is written."""
+    evo, g, _ = make_evo(Nr=20, Nmu=16)
+    psi = gaussian_psi(g)
+    evo.set_initial_data(psi, 0.5 * psi, dt_init=1e-3)
+    dt = evo.cfl_dt(cfl=0.3)
+    t_final = 4 * dt
+    n_snap = SnapshotWriter.count_snapshots(t_final, dt, 4)
+    gh = g.ghost
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "sv")
+        writer = SnapshotWriter(path, g, n_snap, dtype=np.complex128,
+                                 save_v=True)
+        evo.evolve(t_final=t_final, dt=dt, snapshot_every=4,
+                   snapshot_writer=writer)
+        writer.close()
+        v_arr = np.load(path + "_v.npy")
+        psi_arr = np.load(path + "_psi.npy")
+        meta = np.load(path + "_meta.npz")
+        assert v_arr.shape == psi_arr.shape == (1, g.Nmu, g.Nr)
+        assert np.array_equal(v_arr[0], evo.v[gh:gh + g.Nmu, gh:gh + g.Nr])
+        assert str(meta["v_path"]) == "sv_v.npy"
+
+        path2 = os.path.join(tmpdir, "nov")
+        w2 = SnapshotWriter(path2, g, 1)
+        w2.write(0.0, evo.psi)
+        w2.close()
+        assert not os.path.exists(path2 + "_v.npy")
+        assert "v_path" not in np.load(path2 + "_meta.npz").files
+
+
+def test_waveforms_v_is_time_derivative_of_waveforms():
+    """waveforms_v must record v = d_t psi at the detectors: compare with a
+    4th-order centered finite difference of the recorded psi waveform
+    (agrees to ~5e-6 relative; a 2nd-order difference only to ~2e-3)."""
+    evo, g, _ = make_evo(Nr=60, Nmu=16)
+    psi = gaussian_psi(g)
+    evo.set_initial_data(psi, psi, dt_init=1e-3)
+    evo.add_detector(12.0)
+    dt = evo.cfl_dt(cfl=0.3)
+    evo.evolve(t_final=200 * dt, dt=dt)
+    w = evo.waveforms[12.0]
+    wv = evo.waveforms_v[12.0]
+    assert wv.shape == w.shape
+    fd = (-w[4:] + 8 * w[3:-1] - 8 * w[1:-3] + w[:-4]) / (12 * dt)
+    err = np.abs(fd - wv[2:-2]).max() / np.abs(wv).max()
+    assert err < 1e-4
+
+
 def test_snapshot_writer_radial_clip():
     """r_save_max clips the streamed snapshot's radial extent."""
     evo, g, _ = make_evo(Nr=40, Nmu=16, M=1.0)
