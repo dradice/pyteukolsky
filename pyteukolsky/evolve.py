@@ -347,11 +347,12 @@ class Evolution:
                 dt_mu = 2.0 * np.sqrt(A_int / max_angular_eigenvalue)
             else:
                 dt_mu = np.full_like(A_int, np.inf)
-            # The modal filter damps the highest basis function at the rate
-            # angular_filter; RK4 is stable for |rate dt| < 2.8 on the
-            # negative real axis. Same unit of 2.
-            if eq.filter_matrix is not None and eq.angular_filter > 0:
-                dt_filter = 2.0 / eq.angular_filter
+            # The modal filter damps basis functions at rates up to
+            # max_filter_rate; RK4 is stable for |rate dt| < 2.8 on the
+            # negative real axis. Same unit of 2. (With one node the only
+            # mode is not damped and there is no limit.)
+            if eq.max_filter_rate > 0:
+                dt_filter = 2.0 / eq.max_filter_rate
         return cfl * min(float(np.minimum(dt_r, dt_mu).min()), dt_filter)
 
     # ------------------------------------------------------------------

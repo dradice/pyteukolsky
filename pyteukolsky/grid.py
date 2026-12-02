@@ -33,7 +33,7 @@ branch on it.
 import numpy as np
 from scipy.special import roots_jacobi
 
-from .initialdata import jacobi_polynomial
+from .initialdata import jacobi_polynomial_table
 
 
 def _r_of_x_loguniform(x, M, r_t):
@@ -219,10 +219,9 @@ class Grid:
         self.mu_weights = jacobi_weights / weight_function
         self.ell = max(abs(m), abs(spin)) + np.arange(n_modes)
         basis_envelope = np.sqrt(weight_function)
-        basis_values = np.empty((n_modes, n_modes))
-        for degree in range(n_modes):
-            basis_values[:, degree] = (basis_envelope
-                                       * jacobi_polynomial(degree, alpha, beta, mu_nodes))
+        # column n = envelope * P_n, all degrees from one recurrence pass
+        basis_values = (basis_envelope[None, :]
+                        * jacobi_polynomial_table(n_modes - 1, alpha, beta, mu_nodes)).T
         # normalize with the quadrature, which is exact for these products
         norms = np.sqrt(2.0 * np.pi * np.sum(self.mu_weights[:, None] * basis_values**2,
                                              axis=0))

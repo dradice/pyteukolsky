@@ -92,7 +92,31 @@ Plus two leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`) and
 
 - **Detectors.** `add_detector(r)` interpolates linearly in r (2nd order,
   errors ~1e-3 at 0.5M spacing). `add_detector(r, npoints=6)` uses Lagrange
-  weights in x; use it with `order=4`.
+  weights in x; use it with `order=4`. Every detector is stored as
+  `(r_extract, radial_indices, weights)`.
+
+- **Projection normalisation.** `swsh` is normalised over the sphere,
+  `2 pi * int Y^2 dmu = 1`, and `project_swsh` integrates over mu only, so for
+  `psi = f(r) * swsh(-2, l, m, mu)` it returns `f / (2 pi)`. Multiply by `2 pi`
+  to get the l-coefficient `f` itself (the same holds for
+  `sum(mu_weights * Y * psi)` on the spectral grid).
+
+- **`swsh`** evaluates `_{-2}Y_lm` through the Jacobi polynomial
+  (`jacobi_polynomial`, three-term recurrence), the same function that builds
+  the spectral basis. It reproduces the earlier Wigner-d sum to round-off
+  (signs included) and stays accurate at high l, where that sum lost digits
+  and overflowed. Relation to waveformtools:
+  `swsh(-2, l, m, mu) = (-1)^m Re Yslm_vec(-2, l, m, arccos(mu), 0)`.
+
+- **Backends (`TeukolskyRHS(..., backend=)`).** `"numpy"` is the reference.
+  `"numba"` is a fused single-core kernel (`_numba_rhs.py`); `"cuda"`
+  (`_cuda_rhs.py`, numba.cuda) runs on an NVIDIA GPU. Both match numpy to
+  round-off (`tests/test_numba_backend.py`). For many steps between outputs
+  use `Evolution.advance(n_steps, dt)`: on CUDA it copies the state to the
+  GPU once and back once, while `step()` copies every step. The compiled
+  backends need ghost width >= 2 (order 2) or 3 (order 4) and raise
+  otherwise. Timing on the 4489 x 16 grid (order 4, spectral): numpy 176 ms,
+  numba 15.8 ms, CUDA (GTX 1650 Ti) 1.84 ms per RK4 step.
 
 - **Angular variable is `mu = cos(theta)`, staggered** (default `angular="fd"`). Cells at
   `mu_j = -1 + (j-1/2)*dmu` so no point lands exactly on a pole. The angular

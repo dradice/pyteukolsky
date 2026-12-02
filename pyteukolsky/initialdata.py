@@ -6,26 +6,33 @@ import numpy as np
 from math import lgamma
 
 
-def jacobi_polynomial(degree, alpha, beta, x):
-    """Jacobi polynomial P_degree^(alpha, beta)(x) by the three-term recurrence.
+def jacobi_polynomial_table(max_degree, alpha, beta, x):
+    """Jacobi polynomials P_n^(alpha, beta)(x) for n = 0 .. max_degree, by the
+    three-term recurrence, in one pass; shape (max_degree + 1,) + x.shape.
 
     The recurrence is stable for x in [-1, 1] at any degree, unlike the
     explicit alternating sums, which lose all accuracy for large degree.
     """
     x = np.asarray(x, dtype=float)
-    previous = np.ones_like(x)
-    if degree == 0:
-        return previous
-    current = 0.5 * (alpha - beta + (alpha + beta + 2.0) * x)
-    for n in range(2, degree + 1):
+    table = np.empty((max_degree + 1,) + x.shape)
+    table[0] = 1.0
+    if max_degree == 0:
+        return table
+    table[1] = 0.5 * (alpha - beta + (alpha + beta + 2.0) * x)
+    for n in range(2, max_degree + 1):
         # standard recurrence (Abramowitz & Stegun 22.7.1), with c = 2n + alpha + beta
         c = 2.0 * n + alpha + beta
         lead = 2.0 * n * (n + alpha + beta) * (c - 2.0)
         shift = (c - 1.0) * (alpha**2 - beta**2)
         slope = (c - 2.0) * (c - 1.0) * c
         back = 2.0 * (n + alpha - 1.0) * (n + beta - 1.0) * c
-        previous, current = current, ((shift + slope * x) * current - back * previous) / lead
-    return current
+        table[n] = ((shift + slope * x) * table[n - 1] - back * table[n - 2]) / lead
+    return table
+
+
+def jacobi_polynomial(degree, alpha, beta, x):
+    """Jacobi polynomial P_degree^(alpha, beta)(x) (see jacobi_polynomial_table)."""
+    return jacobi_polynomial_table(degree, alpha, beta, x)[degree]
 
 
 def _log_binomial(n, k):
@@ -83,8 +90,17 @@ def swsh(spin, ell, m, mu):
     half_cos = np.sqrt(np.maximum((1.0 + mu) / 2.0, 0.0))   # cos(theta/2)
     log_scale = 0.5 * (_log_binomial(2 * ell - degree, degree + a)
                        - _log_binomial(degree + b, b))
-    wigner_d = (sign * np.exp(log_scale) * half_sin**a * half_cos**b
-                * jacobi_polynomial(degree, a, b, mu))
+    # Scale and half-angle powers are combined in log space: separately, the
+    # scale overflows at high l (e.g. l = m = 1100) although the product is
+    # O(1). log(0) = -inf at a pole gives exp(-inf) = 0; a zero exponent
+    # contributes nothing there.
+    with np.errstate(divide="ignore"):
+        log_envelope = log_scale
+        if a > 0:
+            log_envelope = log_envelope + a * np.log(half_sin)
+        if b > 0:
+            log_envelope = log_envelope + b * np.log(half_cos)
+    wigner_d = sign * np.exp(log_envelope) * jacobi_polynomial(degree, a, b, mu)
     return np.sqrt((2 * ell + 1) / (4.0 * np.pi)) * wigner_d
 
 

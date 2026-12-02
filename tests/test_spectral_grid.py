@@ -123,6 +123,7 @@ def test_run_record_includes_angular_filter():
 
 
 def test_plot_waveforms_projection_uses_saved_weights():
+    pytest.importorskip("matplotlib")   # plot_waveforms.py imports it; it is the "plot" extra
     path = os.path.join(os.path.dirname(__file__), "..", "scripts", "plot_waveforms.py")
     spec = importlib.util.spec_from_file_location("plot_waveforms", path)
     plot_waveforms = importlib.util.module_from_spec(spec)
@@ -227,3 +228,22 @@ def test_spectral_schwarzschild_qnm():
     expected = SCHWARZSCHILD_L2_FREQUENCY
     assert abs(oscillation_frequency - expected.real) / expected.real < 0.005
     assert abs(damping_frequency - expected.imag) / abs(expected.imag) < 0.01
+
+
+def test_swsh_finite_at_high_degree():
+    """Scale and envelope are combined in log space, so l = m = 1100 does not overflow."""
+    ell = 1100
+    value = swsh(-2, ell, ell, np.array([-1.0, 0.0, 0.5, 1.0]))
+    assert np.all(np.isfinite(value))
+    # |d^l_{m'm}| <= 1, so |Y| <= sqrt((2l + 1) / 4 pi); the equator value is O(that bound)
+    bound = np.sqrt((2 * ell + 1) / (4 * np.pi))
+    assert np.all(np.abs(value) <= bound * (1 + 1e-12))
+    assert abs(value[1]) > 1e-3 * bound
+
+
+def test_cfl_ignores_filter_that_damps_nothing():
+    """With one angular node the filter profile is zero, so it must not limit dt."""
+    grid = Grid(1.9, 50.0, Nmu=1, Nr=20, angular="spectral", m=2)
+    plain = Evolution(TeukolskyRHS(grid, 1.0, 0.0, 2)).cfl_dt()
+    filtered = Evolution(TeukolskyRHS(grid, 1.0, 0.0, 2, angular_filter=1e8)).cfl_dt()
+    assert filtered == plain

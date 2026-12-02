@@ -75,11 +75,13 @@ class TeukolskyRHS:
             self.ang_eig = -(ell - 2.0) * (ell + 3.0)
             self.ang_matrix = grid.modal_operator(self.ang_eig).astype(complex)
         self.filter_matrix = None
+        self.max_filter_rate = 0.0       # largest modal damping rate (for the CFL limit)
         if self.spectral_mu and angular_filter > 0:
             mode_indices = np.arange(grid.Nmu)
             damping_profile = (mode_indices / max(grid.Nmu - 1, 1)) ** angular_filter_order
             self.filter_matrix = grid.modal_operator(
                 -angular_filter * damping_profile).astype(complex)
+            self.max_filter_rate = float(angular_filter * damping_profile.max())
 
         # Every coefficient is a product of a function of r and a function of
         # mu, except Sigma (hence A). The factors are kept for the compiled
