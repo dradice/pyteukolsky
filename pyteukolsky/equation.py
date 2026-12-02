@@ -42,7 +42,9 @@ class TeukolskyRHS:
         angular_filter_order : even exponent of that profile (default 16).
         backend : "numpy" (default, the reference implementation) or
             "numba" (one fused compiled kernel, pyteukolsky/_numba_rhs.py;
-            same interior result to round-off, output ghost cells zero).
+            same interior result to round-off, output ghost cells zero), or
+            "cuda" (numba.cuda kernels, pyteukolsky/_cuda_rhs.py; the state
+            stays on the GPU inside Evolution.advance).
         """
         self.grid = grid
         self.M = M
@@ -117,19 +119,19 @@ class TeukolskyRHS:
         # inward of i_exc).
         self._n_excision_cols = 1 if grid.order == 2 else 2
 
-        if backend not in ("numpy", "numba"):
-            raise ValueError(f"backend must be 'numpy' or 'numba', got {backend!r}")
+        if backend not in ("numpy", "numba", "cuda"):
+            raise ValueError(f"backend must be 'numpy', 'numba' or 'cuda', got {backend!r}")
         self.backend = backend
         if backend == "numba":
             self._setup_numba()
+        elif backend == "cuda":
+            from ._cuda_rhs import CudaRHS
+            self._cuda = CudaRHS(self)
 
-    def _setup_numba(self):
-        from . import _numba_rhs
-        self._nb = _numba_rhs
+    def _factored_coefficients(self):
+        """(Delta_r, Cr_r, invA, B_r, Cv_r, Cv_mu, V_mu) for the compiled
+        backends, checked against the 2D arrays of the numpy path."""
         g = self.grid
-        sh = g.shape
-        self._P = np.zeros(sh, dtype=complex)
-        self._Q = np.zeros(sh, dtype=complex)
         c = lambda a: np.ascontiguousarray(a, dtype=complex)
         # Factored coefficients: Delta, Cr, B depend on r only, V on mu
         # only, Cv = (4r + 6M) + 4i a mu, and A = Sigma + 2Mr is real.
@@ -150,8 +152,17 @@ class TeukolskyRHS:
         assert np.allclose(V_mu[:, None], self.V, rtol=1e-14, atol=1e-14)
         assert np.allclose(invA, self.invA, rtol=1e-14, atol=0)
         f = lambda x: np.ascontiguousarray(x, dtype=float)
-        self._nb_coef = (f(Delta_r), c(Cr_r), f(invA), f(B_r), c(Cv_r),
-                         c(Cv_mu), f(V_mu))
+        return (f(Delta_r), c(Cr_r), f(invA), f(B_r), c(Cv_r), c(Cv_mu), f(V_mu))
+
+    def _setup_numba(self):
+        from . import _numba_rhs
+        self._nb = _numba_rhs
+        g = self.grid
+        sh = g.shape
+        self._P = np.zeros(sh, dtype=complex)
+        self._Q = np.zeros(sh, dtype=complex)
+        c = lambda a: np.ascontiguousarray(a, dtype=complex)
+        self._nb_coef = self._factored_coefficients()
         self._nb_inv_drdx = np.ascontiguousarray(1.0 / g.drdx, dtype=float)
         self._A = np.zeros(sh, dtype=complex)
         self._Fp = np.zeros(sh, dtype=complex)
@@ -196,6 +207,8 @@ class TeukolskyRHS:
         -------
         (dpsi_dt, dv_dt) : complex128 arrays of shape grid.shape
         """
+        if self.backend == "cuda":
+            return self._cuda.rhs(psi, v)
         if self.backend == "numba":
             dpsi = np.empty_like(psi, dtype=complex)
             dv = np.empty_like(v, dtype=complex)

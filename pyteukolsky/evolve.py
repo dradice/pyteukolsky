@@ -341,6 +341,9 @@ class Evolution:
 
     def step(self, dt):
         """Advance state (psi, v) by one RK4 step of size dt."""
+        if getattr(self.rhs_obj, "backend", "numpy") == "cuda":
+            self.advance(1, dt)
+            return
         if getattr(self.rhs_obj, "backend", "numpy") == "numba":
             self._step_numba(dt)
             return
@@ -354,6 +357,23 @@ class Evolution:
         self.psi += (dt / 6.0) * (k1p + 2*k2p + 2*k3p + k4p)
         self.v   += (dt / 6.0) * (k1v + 2*k2v + 2*k3v + k4v)
         self.t   += dt
+
+    def advance(self, n_steps, dt):
+        """n_steps RK4 steps of size dt. With backend="cuda" the state is
+        copied to the GPU once, stepped there, and copied back once, so use
+        this (not repeated step()) between outputs."""
+        if getattr(self.rhs_obj, "backend", "numpy") != "cuda":
+            for _ in range(n_steps):
+                self.step(dt)
+            return
+        from numba import cuda
+        cu = self.rhs_obj._cuda
+        dp = cuda.to_device(np.ascontiguousarray(self.psi, dtype=complex))
+        dv = cuda.to_device(np.ascontiguousarray(self.v, dtype=complex))
+        cu.rk4_steps(dp, dv, n_steps, dt)
+        self.psi = dp.copy_to_host()
+        self.v = dv.copy_to_host()
+        self.t += n_steps * dt
 
     def _step_numba(self, dt):
         """RK4 with preallocated buffers and the fused numba RHS."""
