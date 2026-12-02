@@ -68,7 +68,33 @@ Plus two leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`) and
   horizon, coarse far away. `dr_cell = r*dx` is the physical cell width used by
   CFL.
 
-- **Angular variable is `mu = cos(theta)`, staggered.** Cells at
+- **Log-uniform radial map (opt-in, `Grid(rmap="loguniform", r_transition=r_t)`).**
+  `x = ln(r/M) + r/r_t`: log spacing (`~r*dx`) for `r << r_t`, uniform spacing
+  `r_t*dx` beyond, so outgoing waves keep a fixed number of points per
+  wavelength out to large extraction radii. `r(x)` is inverted by Newton
+  (`_r_of_x_loguniform`); `drdx = r r_t/(r+r_t)`,
+  `d2rdx2 = drdx r_t^2/(r+r_t)^2`. All radial stencils already take general
+  `drdx`/`d2rdx2`, so nothing else changes. Use `Grid.x_of_r`/`r_of_x`.
+
+- **Spectral angular grid (opt-in, `Grid(angular="spectral", m=m)`).** Nodes
+  are Gauss-Jacobi points for the weight `(1-mu)^|m-2| (1+mu)^|m+2|`, the
+  pole behaviour of `_{-2}Y_lm`; the basis is `_{-2}Y_lm`,
+  `l = max(|m|,2) ..`, built from Jacobi polynomials. `TeukolskyRHS` applies
+  the whole angular part (`angular - V`) as one matrix with eigenvalue
+  `-(l-2)(l+3)`. `Grid.mu_weights` integrates products of basis functions
+  exactly: pass it to `project_swsh(..., weights=)` and the l-projections
+  are exact (no Gram-matrix correction). There are no angular ghost rows:
+  `ghost_mu = 0`, so slice mu with `ghost_mu` or use `Grid.mu_interior`,
+  never `ghost`. KO dissipation in mu is off; `angular_filter=` gives an
+  optional high-l modal damping instead. At `a = 0` the l modes do not
+  couple and the angular discretization is exact; for `a != 0` choose
+  `Nmu` a few beyond the highest l that matters.
+
+- **Detectors.** `add_detector(r)` interpolates linearly in r (2nd order,
+  errors ~1e-3 at 0.5M spacing). `add_detector(r, npoints=6)` uses Lagrange
+  weights in x; use it with `order=4`.
+
+- **Angular variable is `mu = cos(theta)`, staggered** (default `angular="fd"`). Cells at
   `mu_j = -1 + (j-1/2)*dmu` so no point lands exactly on a pole. The angular
   operator is the Legendre operator `d/dmu[(1-mu^2) d/dmu]` (flux form, faces at
   `mu_j + dmu/2`) and the potential is rational: `V = (2mu - m)^2/(1-mu^2) - 2`.
