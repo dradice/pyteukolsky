@@ -9,7 +9,7 @@ pytest.importorskip("numba")
 from pyteukolsky import Grid, TeukolskyRHS, Evolution, gaussian_pulse
 
 
-def _cuda_ok():
+def _cuda_available():
     try:
         from numba import cuda
         return cuda.is_available()
@@ -18,25 +18,27 @@ def _cuda_ok():
 
 
 BACKENDS = ["numba", pytest.param("cuda", marks=pytest.mark.skipif(
-    not _cuda_ok(), reason="no CUDA device"))]
+    not _cuda_available(), reason="no CUDA device"))]
 
 
-def _make(order, angular, rmap, a, m, one_sided, eps, filt, backend):
-    kw = dict(rmap=rmap, r_transition=15.0 if rmap == "loguniform" else None,
-              angular=angular, m=m if angular == "spectral" else None)
-    g = Grid(1.5, 120.0, Nmu=12, Nr=160, order=order, **kw)
-    rhs = TeukolskyRHS(g, 1.0, a, m, dissipation=eps, one_sided_horizon=one_sided,
-                       angular_filter=filt if angular == "spectral" else 0.0,
+def _make_grid_and_rhs(order, angular, rmap, a, m, backend, *, one_sided,
+                       dissipation, angular_filter):
+    grid_options = dict(rmap=rmap, r_transition=15.0 if rmap == "loguniform" else None,
+                        angular=angular, m=m if angular == "spectral" else None)
+    grid = Grid(1.5, 120.0, Nmu=12, Nr=160, order=order, **grid_options)
+    rhs = TeukolskyRHS(grid, 1.0, a, m, dissipation=dissipation,
+                       one_sided_horizon=one_sided,
+                       angular_filter=angular_filter if angular == "spectral" else 0.0,
                        backend=backend)
-    return g, rhs
+    return grid, rhs
 
 
-def _state(g, m, seed=0):
+def _random_state(grid, m, seed=0):
     rng = np.random.default_rng(seed)
-    psi = gaussian_pulse(g, r0=8.0, sigma_r=2.0, ell=2, m=m)
-    psi += 0.3 * gaussian_pulse(g, r0=15.0, sigma_r=3.0, ell=3, m=m) * (1 + 0.5j)
-    psi += 1e-3 * (rng.standard_normal(g.shape) + 1j * rng.standard_normal(g.shape))
-    v = 0.2j * psi + 1e-3 * rng.standard_normal(g.shape)
+    psi = gaussian_pulse(grid, r0=8.0, sigma_r=2.0, ell=2, m=m)
+    psi += 0.3 * gaussian_pulse(grid, r0=15.0, sigma_r=3.0, ell=3, m=m) * (1 + 0.5j)
+    psi += 1e-3 * (rng.standard_normal(grid.shape) + 1j * rng.standard_normal(grid.shape))
+    v = 0.2j * psi + 1e-3 * rng.standard_normal(grid.shape)
     return psi, v
 
 
@@ -45,51 +47,78 @@ CASES = list(itertools.product(
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("order,angular,rmap,one_sided,eps", CASES)
-def test_rhs_matches_numpy(order, angular, rmap, one_sided, eps, backend):
+@pytest.mark.parametrize("order,angular,rmap,one_sided,dissipation", CASES)
+def test_rhs_matches_numpy(order, angular, rmap, one_sided, dissipation, backend):
     m, a = 2, 0.7
-    filt = 0.5 if eps > 0 else 0.0
-    g, r_np = _make(order, angular, rmap, a, m, one_sided, eps, filt, "numpy")
-    _, r_nb = _make(order, angular, rmap, a, m, one_sided, eps, filt, backend)
-    psi, v = _state(g, m)
-    a1, b1 = r_np.rhs(psi, v)
-    a2, b2 = r_nb.rhs(psi, v)
-    I = g.interior
-    for x, y in ((a1, a2), (b1, b2)):
-        scale = np.max(np.abs(x[I]))
-        assert np.max(np.abs(x[I] - y[I])) <= 1e-12 * scale
+    angular_filter = 0.5 if dissipation > 0 else 0.0
+    settings = dict(one_sided=one_sided, dissipation=dissipation,
+                    angular_filter=angular_filter)
+    grid, reference_rhs = _make_grid_and_rhs(order, angular, rmap, a, m, "numpy", **settings)
+    _, candidate_rhs = _make_grid_and_rhs(order, angular, rmap, a, m, backend, **settings)
+    psi, v = _random_state(grid, m)
+    expected_dpsi, expected_dv = reference_rhs.rhs(psi, v)
+    actual_dpsi, actual_dv = candidate_rhs.rhs(psi, v)
+    interior = grid.interior
+    for expected, actual in ((expected_dpsi, actual_dpsi), (expected_dv, actual_dv)):
+        scale = np.max(np.abs(expected[interior]))
+        assert np.max(np.abs(expected[interior] - actual[interior])) <= 1e-12 * scale
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("angular,m", [("fd", 2), ("spectral", 2), ("spectral", -1)])
 def test_evolution_matches_numpy(angular, m, backend):
-    out = []
-    for backend in ("numpy", backend):
-        g, rhs = _make(4, angular, "loguniform", 0.6, m, True, 0.1, 0.2, backend)
+    results = []
+    for backend_name in ("numpy", backend):
+        grid, rhs = _make_grid_and_rhs(4, angular, "loguniform", 0.6, m, backend_name,
+                                       one_sided=True, dissipation=0.1, angular_filter=0.2)
         evo = Evolution(rhs)
-        psi = gaussian_pulse(g, r0=8.0, sigma_r=2.0, ell=2, m=m)
-        evo.set_state(psi, np.zeros(g.shape, dtype=complex))
+        psi = gaussian_pulse(grid, r0=8.0, sigma_r=2.0, ell=2, m=m)
+        evo.set_state(psi, np.zeros(grid.shape, dtype=complex))
         evo.add_detector(30.0, npoints=6)
         evo.evolve(20.0, cfl=0.4)
-        out.append((evo.psi[g.interior].copy(), evo.waveforms[30.0].copy(), evo.times.copy()))
-    (p1, w1, t1), (p2, w2, t2) = out
-    assert np.array_equal(t1, t2)
-    assert np.max(np.abs(p1 - p2)) <= 1e-11 * np.max(np.abs(p1))
-    assert np.max(np.abs(w1 - w2)) <= 1e-11 * np.max(np.abs(w1))
+        results.append((evo.psi[grid.interior].copy(), evo.waveforms[30.0].copy(),
+                        evo.times.copy()))
+    (expected_psi, expected_waveform, expected_times), \
+        (actual_psi, actual_waveform, actual_times) = results
+    assert np.array_equal(expected_times, actual_times)
+    assert np.max(np.abs(expected_psi - actual_psi)) <= 1e-11 * np.max(np.abs(expected_psi))
+    assert (np.max(np.abs(expected_waveform - actual_waveform))
+            <= 1e-11 * np.max(np.abs(expected_waveform)))
 
 
-@pytest.mark.skipif(not _cuda_ok(), reason="no CUDA device")
+@pytest.mark.skipif(not _cuda_available(), reason="no CUDA device")
 @pytest.mark.parametrize("angular", ["fd", "spectral"])
 def test_cuda_advance_matches_numpy(angular):
     """Many steps on the device between host copies (Evolution.advance)."""
     m = 2
-    res = []
-    for backend in ("numpy", "cuda"):
-        g, rhs = _make(4, angular, "loguniform", 0.6, m, True, 0.1, 0.2, backend)
+    final_states = []
+    for backend_name in ("numpy", "cuda"):
+        grid, rhs = _make_grid_and_rhs(4, angular, "loguniform", 0.6, m, backend_name,
+                                       one_sided=True, dissipation=0.1, angular_filter=0.2)
         evo = Evolution(rhs)
-        evo.set_state(gaussian_pulse(g, r0=8.0, sigma_r=2.0, ell=2, m=m),
-                      np.zeros(g.shape, dtype=complex))
+        evo.set_state(gaussian_pulse(grid, r0=8.0, sigma_r=2.0, ell=2, m=m),
+                      np.zeros(grid.shape, dtype=complex))
         dt = evo.cfl_dt(0.4)
         evo.advance(150, dt)
-        res.append(evo.psi[g.interior].copy())
-    assert np.max(np.abs(res[0] - res[1])) <= 1e-11 * np.max(np.abs(res[0]))
+        final_states.append(evo.psi[grid.interior].copy())
+    expected_psi, actual_psi = final_states
+    assert np.max(np.abs(expected_psi - actual_psi)) <= 1e-11 * np.max(np.abs(expected_psi))
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_compiled_backend_rejects_narrow_ghost_width(backend):
+    """The compiled kernels always fill and use two ghost columns at order 2."""
+    grid = Grid(1.5, 120.0, Nmu=8, Nr=60, order=2, ghost=1)
+    with pytest.raises(ValueError, match="ghost"):
+        TeukolskyRHS(grid, 1.0, 0.0, 2, backend=backend)
+    TeukolskyRHS(grid, 1.0, 0.0, 2, backend="numpy")   # still allowed
+
+
+@pytest.mark.parametrize("backend", ["numpy"] + BACKENDS)
+def test_advance_rejects_negative_step_count(backend):
+    grid, rhs = _make_grid_and_rhs(4, "spectral", "loguniform", 0.0, 2, backend,
+                                   one_sided=True, dissipation=0.0, angular_filter=0.0)
+    evo = Evolution(rhs)
+    with pytest.raises(ValueError, match="n_steps"):
+        evo.advance(-1, 0.1)
+    assert evo.t == 0.0

@@ -21,16 +21,19 @@ Angular coordinate mu = cos(theta), one of two discretizations.
     functions, so the modal transform and the l-projections are exact.
     There are no angular ghost rows (ghost_mu = 0).
 
-Ghost width is 2 cells per side in each direction for order=2 (default),
-3 cells per side for order=4 (opt-in radial finite differences). The
-angular operator (`angular`,
-`fill_ghosts_mu`, `ko_dissipation_mu`) is always 2nd order regardless of
-`order`; only the radial stencils (`dr`, `drr`, `dr_onesided`,
-`drr_onesided`, `fill_ghosts_r`, `ko_dissipation_r`) branch on it.
+Radial ghost width defaults to 2 cells per side for order=2 and 3 for
+order=4 (opt-in radial finite differences); the finite-difference angular
+grid uses the same width, the spectral angular grid none. The FD angular
+operator (`angular`, `fill_ghosts_mu`, `ko_dissipation_mu`) is always 2nd
+order regardless of `order`; only the radial stencils (`dr`, `drr`,
+`dr_onesided`, `drr_onesided`, `fill_ghosts_r`, `ko_dissipation_r`)
+branch on it.
 """
 
 import numpy as np
-from scipy.special import roots_jacobi, eval_jacobi
+from scipy.special import roots_jacobi
+
+from .initialdata import jacobi_polynomial
 
 
 def _r_of_x_loguniform(x, M, r_t):
@@ -38,15 +41,19 @@ def _r_of_x_loguniform(x, M, r_t):
 
     With y = r/r_t and z = x + ln(M/r_t): ln y + y = z. Newton on u = ln y,
     g(u) = u + e^u - z (convex, increasing), started to the right of the
-    root, converges monotonically and never overflows.
+    root, converges monotonically and never overflows. The iteration stops
+    once the largest Newton update is at round-off relative to u.
     """
+    max_iterations = 100
+    relative_step_tolerance = 1e-15
     z = np.asarray(x, dtype=float) + np.log(M / r_t)
     u = np.where(z <= 1.0, z, np.log(np.maximum(z, 1.0)) + 1.0)
-    for _ in range(100):
-        eu = np.exp(u)
-        du = (u + eu - z) / (1.0 + eu)
-        u = u - du
-        if np.max(np.abs(du)) < 1e-15 * max(1.0, float(np.max(np.abs(u)))):
+    for _ in range(max_iterations):
+        exp_u = np.exp(u)
+        newton_step = (u + exp_u - z) / (1.0 + exp_u)
+        u = u - newton_step
+        largest_u = max(1.0, float(np.max(np.abs(u))))
+        if np.max(np.abs(newton_step)) < relative_step_tolerance * largest_u:
             break
     return r_t * np.exp(u)
 
@@ -133,8 +140,8 @@ class Grid:
             self.drdx = self.r * rt / (self.r + rt)
             self.d2rdx2 = self.drdx * rt**2 / (self.r + rt)**2
 
-        # Physical radial cell width at interior cells, used by the CFL
-        # condition: dr_local = drdx * dx.
+        # Physical radial cell width at interior cells; the CFL time step
+        # uses it: dr_local = drdx * dx.
         self.dr_cell = self.drdx[g : g + Nr] * self.dx   # shape (Nr,)
 
         # --- angular coordinate ---
@@ -202,24 +209,26 @@ class Grid:
                         (the normalization of _sY_lm on the sphere)
           _to_modes   : (Nmu, Nmu) with c = _to_modes @ f
         """
-        N, m, s = self.Nmu, self.m, self.spin
-        alpha, beta = abs(m + s), abs(m - s)   # (1-mu)^alpha (1+mu)^beta
-        x, wq = roots_jacobi(N, alpha, beta)
-        order = np.argsort(x)
-        x, wq = x[order], wq[order]
-        W = (1.0 - x)**alpha * (1.0 + x)**beta
-        self._mu = x
-        self.mu_weights = wq / W
-        self.ell = max(abs(m), abs(s)) + np.arange(N)
-        env = np.sqrt(W)
-        Y = np.empty((N, N))
-        for n in range(N):
-            Y[:, n] = env * eval_jacobi(n, alpha, beta, x)
-        # normalize with the (exact) quadrature
-        norm = np.sqrt(2.0 * np.pi * np.sum(self.mu_weights[:, None] * Y**2, axis=0))
-        Y /= norm[None, :]
-        self._Ybasis = Y
-        self._to_modes = 2.0 * np.pi * Y.T * self.mu_weights[None, :]
+        n_modes, m, spin = self.Nmu, self.m, self.spin
+        alpha, beta = abs(m + spin), abs(m - spin)   # (1-mu)^alpha (1+mu)^beta
+        mu_nodes, jacobi_weights = roots_jacobi(n_modes, alpha, beta)
+        ascending = np.argsort(mu_nodes)
+        mu_nodes, jacobi_weights = mu_nodes[ascending], jacobi_weights[ascending]
+        weight_function = (1.0 - mu_nodes)**alpha * (1.0 + mu_nodes)**beta
+        self._mu = mu_nodes
+        self.mu_weights = jacobi_weights / weight_function
+        self.ell = max(abs(m), abs(spin)) + np.arange(n_modes)
+        basis_envelope = np.sqrt(weight_function)
+        basis_values = np.empty((n_modes, n_modes))
+        for degree in range(n_modes):
+            basis_values[:, degree] = (basis_envelope
+                                       * jacobi_polynomial(degree, alpha, beta, mu_nodes))
+        # normalize with the quadrature, which is exact for these products
+        norms = np.sqrt(2.0 * np.pi * np.sum(self.mu_weights[:, None] * basis_values**2,
+                                             axis=0))
+        basis_values /= norms[None, :]
+        self._Ybasis = basis_values
+        self._to_modes = 2.0 * np.pi * basis_values.T * self.mu_weights[None, :]
 
     def modal_operator(self, diag):
         """Matrix (Nmu, Nmu) acting on mu-columns that multiplies basis
@@ -228,13 +237,13 @@ class Grid:
             raise RuntimeError("modal_operator needs angular='spectral'")
         return self._Ybasis @ (np.asarray(diag)[:, None] * self._to_modes)
 
-    def to_modes(self, f):
-        """Basis coefficients of f along axis 0 (spectral grid only)."""
-        return self._to_modes @ f
+    def to_modes(self, field_values):
+        """Basis coefficients of field_values along axis 0 (spectral grid only)."""
+        return self._to_modes @ field_values
 
-    def from_modes(self, c):
+    def from_modes(self, mode_coefficients):
         """Field values at the nodes from basis coefficients."""
-        return self._Ybasis @ c
+        return self._Ybasis @ mode_coefficients
 
     # ------------------------------------------------------------------
     # Finite-difference operators

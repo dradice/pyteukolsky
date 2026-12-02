@@ -177,7 +177,7 @@ class Evolution:
         self.psi = np.zeros(self.grid.shape, dtype=complex)
         self.v   = np.zeros(self.grid.shape, dtype=complex)
         self.t   = 0.0
-        self._detectors = []   # list of (r_ext, abs_i0, abs_i1, w0, w1)
+        self._detectors = []   # list of (r_ext, radial_indices, weights)
         self.times     = np.array([], dtype=float)
         self.waveforms = {}    # {r_ext: ndarray shape (Nt, Nmu)} after evolve()
         self.waveforms_v = {}  # same, for v = d_t psi at the detectors
@@ -259,34 +259,45 @@ class Evolution:
             Interpolation stencil width.
         """
         g = self.grid
-        if npoints != 2:
+        if npoints == 2:
+            radial_indices, weights = self._linear_stencil(r_extract)
+        else:
             if npoints < 2 or npoints % 2 or npoints > g.Nr:
                 raise ValueError(f"npoints must be even, 2..Nr; got {npoints}")
-            x_int = g._x[g.ghost:g.ghost + g.Nr]
-            xe = float(g.x_of_r(r_extract))
-            i_lo = int(np.searchsorted(x_int, xe)) - npoints // 2
-            i_lo = int(np.clip(i_lo, 0, g.Nr - npoints))
-            xs = x_int[i_lo:i_lo + npoints]
-            w = np.ones(npoints)
-            for j in range(npoints):
-                for k in range(npoints):
-                    if k != j:
-                        w[j] *= (xe - xs[k]) / (xs[j] - xs[k])
-            idx = g.ghost + i_lo + np.arange(npoints)
-            self._detectors.append((r_extract, idx, w))
-            self.waveforms[r_extract] = np.empty((0, g.Nmu), dtype=complex)
-            self.waveforms_v[r_extract] = np.empty((0, g.Nmu), dtype=complex)
-            return
-        r_int = g.r[g.ghost:g.ghost + g.Nr]  # interior r, shape (Nr,)
-        idx = int(np.searchsorted(r_int, r_extract))
-        idx = int(np.clip(idx, 1, g.Nr - 1))
-        i0, i1 = idx - 1, idx
-        r0, r1 = r_int[i0], r_int[i1]
-        w1 = float((r_extract - r0) / (r1 - r0))
-        w0 = 1.0 - w1
-        self._detectors.append((r_extract, g.ghost + i0, g.ghost + i1, w0, w1))
+            radial_indices, weights = self._lagrange_stencil(r_extract, npoints)
+        self._detectors.append((r_extract, radial_indices, weights))
         self.waveforms[r_extract] = np.empty((0, g.Nmu), dtype=complex)
         self.waveforms_v[r_extract] = np.empty((0, g.Nmu), dtype=complex)
+
+    def _linear_stencil(self, r_extract):
+        """Padded column indices and weights for linear interpolation in r
+        between the two interior points around r_extract."""
+        g = self.grid
+        r_interior = g.r[g.ghost:g.ghost + g.Nr]
+        upper = int(np.clip(np.searchsorted(r_interior, r_extract), 1, g.Nr - 1))
+        lower = upper - 1
+        upper_weight = float((r_extract - r_interior[lower])
+                             / (r_interior[upper] - r_interior[lower]))
+        radial_indices = g.ghost + np.array([lower, upper])
+        return radial_indices, np.array([1.0 - upper_weight, upper_weight])
+
+    def _lagrange_stencil(self, r_extract, npoints):
+        """Padded column indices and Lagrange weights in x over the npoints
+        interior points nearest r_extract."""
+        g = self.grid
+        x_interior = g._x[g.ghost:g.ghost + g.Nr]
+        extraction_x = float(g.x_of_r(r_extract))
+        stencil_start = int(np.searchsorted(x_interior, extraction_x)) - npoints // 2
+        stencil_start = int(np.clip(stencil_start, 0, g.Nr - npoints))
+        stencil_nodes = x_interior[stencil_start:stencil_start + npoints]
+        weights = np.ones(npoints)
+        for j in range(npoints):
+            for k in range(npoints):
+                if k != j:
+                    weights[j] *= ((extraction_x - stencil_nodes[k])
+                                   / (stencil_nodes[j] - stencil_nodes[k]))
+        radial_indices = g.ghost + stencil_start + np.arange(npoints)
+        return radial_indices, weights
 
     # ------------------------------------------------------------------
     # CFL time step
@@ -326,14 +337,22 @@ class Evolution:
                                  g.dmu / np.sqrt(c_mu2),
                                  np.inf)
 
+        dt_filter = np.inf
         if g.angular_mode == "spectral":
             # The angular operator has eigenvalues ang_eig (<= 0); the
             # fastest angular oscillation has omega^2 = max|ang_eig| / A.
             # RK4 is stable for |omega dt| < 2.8; use 2 as the unit.
-            lam = float(np.max(np.abs(eq.ang_eig)))
-            dt_mu = (2.0 * np.sqrt(A_int / max(lam, 1e-300))
-                     if lam > 0 else np.full_like(A_int, np.inf))
-        return cfl * float(np.minimum(dt_r, dt_mu).min())
+            max_angular_eigenvalue = float(np.max(np.abs(eq.ang_eig)))
+            if max_angular_eigenvalue > 0:
+                dt_mu = 2.0 * np.sqrt(A_int / max_angular_eigenvalue)
+            else:
+                dt_mu = np.full_like(A_int, np.inf)
+            # The modal filter damps the highest basis function at the rate
+            # angular_filter; RK4 is stable for |rate dt| < 2.8 on the
+            # negative real axis. Same unit of 2.
+            if eq.filter_matrix is not None and eq.angular_filter > 0:
+                dt_filter = 2.0 / eq.angular_filter
+        return cfl * min(float(np.minimum(dt_r, dt_mu).min()), dt_filter)
 
     # ------------------------------------------------------------------
     # Time stepping
@@ -362,40 +381,49 @@ class Evolution:
         """n_steps RK4 steps of size dt. With backend="cuda" the state is
         copied to the GPU once, stepped there, and copied back once, so use
         this (not repeated step()) between outputs."""
+        if n_steps < 0:
+            raise ValueError(f"n_steps must be >= 0, got {n_steps}")
         if getattr(self.rhs_obj, "backend", "numpy") != "cuda":
             for _ in range(n_steps):
                 self.step(dt)
             return
         from numba import cuda
-        cu = self.rhs_obj._cuda
-        dp = cuda.to_device(np.ascontiguousarray(self.psi, dtype=complex))
-        dv = cuda.to_device(np.ascontiguousarray(self.v, dtype=complex))
-        cu.rk4_steps(dp, dv, n_steps, dt)
-        self.psi = dp.copy_to_host()
-        self.v = dv.copy_to_host()
+        cuda_rhs = self.rhs_obj._cuda
+        device_psi = cuda.to_device(np.ascontiguousarray(self.psi, dtype=complex))
+        device_v = cuda.to_device(np.ascontiguousarray(self.v, dtype=complex))
+        cuda_rhs.rk4_steps(device_psi, device_v, n_steps, dt)
+        self.psi = device_psi.copy_to_host()
+        self.v = device_v.copy_to_host()
         self.t += n_steps * dt
 
     def _step_numba(self, dt):
         """RK4 with preallocated buffers and the fused numba RHS."""
         eq = self.rhs_obj
-        nb = eq._nb
-        if getattr(self, "_rk_buf", None) is None or self._rk_buf[0].shape != self.psi.shape:
-            self._rk_buf = [np.zeros(self.psi.shape, dtype=complex) for _ in range(10)]
+        kernels = eq._nb
+        shape = self.psi.shape
+        if getattr(self, "_stage_slopes", None) is None or self._stage_state[0].shape != shape:
+            def new_pair():
+                return (np.zeros(shape, dtype=complex), np.zeros(shape, dtype=complex))
+            self._stage_slopes = [new_pair() for _ in range(4)]   # (k_psi, k_v) per stage
+            self._stage_state = new_pair()                        # stage input
             self.psi = np.ascontiguousarray(self.psi, dtype=complex)
             self.v = np.ascontiguousarray(self.v, dtype=complex)
-        k1p, k1v, k2p, k2v, k3p, k3v, k4p, k4v, yp, yv = self._rk_buf
-        eq.rhs_into(self.psi, self.v, k1p, k1v)
-        nb.axpy_into(yp, self.psi, k1p, 0.5 * dt)
-        nb.axpy_into(yv, self.v, k1v, 0.5 * dt)
-        eq.rhs_into(yp, yv, k2p, k2v)
-        nb.axpy_into(yp, self.psi, k2p, 0.5 * dt)
-        nb.axpy_into(yv, self.v, k2v, 0.5 * dt)
-        eq.rhs_into(yp, yv, k3p, k3v)
-        nb.axpy_into(yp, self.psi, k3p, dt)
-        nb.axpy_into(yv, self.v, k3v, dt)
-        eq.rhs_into(yp, yv, k4p, k4v)
-        nb.rk4_combine(self.psi, k1p, k2p, k3p, k4p, dt)
-        nb.rk4_combine(self.v, k1v, k2v, k3v, k4v, dt)
+        stage_psi, stage_v = self._stage_state
+        (k1_psi, k1_v), (k2_psi, k2_v), (k3_psi, k3_v), (k4_psi, k4_v) = self._stage_slopes
+
+        def prepare_stage(slope_psi, slope_v, step_size):
+            kernels.axpy_into(stage_psi, self.psi, slope_psi, step_size)
+            kernels.axpy_into(stage_v, self.v, slope_v, step_size)
+
+        eq.rhs_into(self.psi, self.v, k1_psi, k1_v)
+        prepare_stage(k1_psi, k1_v, 0.5 * dt)
+        eq.rhs_into(stage_psi, stage_v, k2_psi, k2_v)
+        prepare_stage(k2_psi, k2_v, 0.5 * dt)
+        eq.rhs_into(stage_psi, stage_v, k3_psi, k3_v)
+        prepare_stage(k3_psi, k3_v, dt)
+        eq.rhs_into(stage_psi, stage_v, k4_psi, k4_v)
+        kernels.rk4_combine(self.psi, k1_psi, k2_psi, k3_psi, k4_psi, dt)
+        kernels.rk4_combine(self.v, k1_v, k2_v, k3_v, k4_v, dt)
         self.t += dt
 
     # ------------------------------------------------------------------
@@ -458,18 +486,9 @@ class Evolution:
 
             if step_count % record_every == 0:
                 t_list.append(self.t)
-                for det in self._detectors:
-                    if len(det) == 3:
-                        r_ext, idx, w = det
-                        psi_mu = self.psi[mu_sl][:, idx] @ w
-                        v_mu = self.v[mu_sl][:, idx] @ w
-                    else:
-                        r_ext, ai0, ai1, w0, w1 = det
-                        psi_mu = (w0 * self.psi[mu_sl, ai0]
-                                + w1 * self.psi[mu_sl, ai1])
-                        v_mu = w0 * self.v[mu_sl, ai0] + w1 * self.v[mu_sl, ai1]
-                    w_lists[r_ext].append(psi_mu.copy())
-                    wv_lists[r_ext].append(v_mu)
+                for r_ext, radial_indices, weights in self._detectors:
+                    w_lists[r_ext].append(self.psi[mu_sl][:, radial_indices] @ weights)
+                    wv_lists[r_ext].append(self.v[mu_sl][:, radial_indices] @ weights)
 
             if snapshot_every is not None and step_count % snapshot_every == 0:
                 if snapshot_writer is not None:
@@ -511,6 +530,9 @@ class Evolution:
             order=g.order, ghost=g.ghost,
             rmap=g.rmap, r_transition=g.r_transition,
             angular=g.angular_mode,
+            angular_filter=(eq.angular_filter if g.angular_mode == "spectral" else None),
+            angular_filter_order=(eq.angular_filter_order
+                                  if g.angular_mode == "spectral" else None),
             dissipation=eq.dissipation,
             backend=getattr(eq, "backend", "numpy"),
             one_sided_horizon=eq.one_sided_horizon,

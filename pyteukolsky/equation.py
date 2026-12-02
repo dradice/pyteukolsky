@@ -20,6 +20,14 @@ where
 import numpy as np
 
 
+def _as_contiguous_complex(values):
+    return np.ascontiguousarray(values, dtype=complex)
+
+
+def _as_contiguous_real(values):
+    return np.ascontiguousarray(values, dtype=float)
+
+
 class TeukolskyRHS:
     def __init__(self, grid, M, a, m, dissipation=0.0, one_sided_horizon=False,
                  angular_filter=0.0, angular_filter_order=16, backend="numpy"):
@@ -66,24 +74,40 @@ class TeukolskyRHS:
             ell = grid.ell
             self.ang_eig = -(ell - 2.0) * (ell + 3.0)
             self.ang_matrix = grid.modal_operator(self.ang_eig).astype(complex)
-            n = np.arange(grid.Nmu)
-            prof = (n / max(grid.Nmu - 1, 1)) ** angular_filter_order
-            self.filter_matrix = (grid.modal_operator(-angular_filter * prof)
-                                  .astype(complex) if angular_filter > 0 else None)
+        self.filter_matrix = None
+        if self.spectral_mu and angular_filter > 0:
+            mode_indices = np.arange(grid.Nmu)
+            damping_profile = (mode_indices / max(grid.Nmu - 1, 1)) ** angular_filter_order
+            self.filter_matrix = grid.modal_operator(
+                -angular_filter * damping_profile).astype(complex)
 
-        R  = grid.R.astype(complex)
-        MU = grid.MU.astype(complex)
-
-        self.Sigma = R**2 + a**2 * MU**2
-        self.Delta = R**2 - 2*M*R + a**2
-        self.A     = self.Sigma + 2*M*R
-        self.invA  = 1.0 / self.A
-        self.Cv    = 4*R + 4j*a*MU + 6*M
-        self.Cr    = 2j*a*m + 6*R - 6*M
-        self.B     = 4*M*R
+        # Every coefficient is a product of a function of r and a function of
+        # mu, except Sigma (hence A). The factors are kept for the compiled
+        # backends; the numpy path uses the 2D arrays built from them.
+        radius, mu = grid.r, grid._mu
+        self._Delta_r = radius**2 - 2*M*radius + a**2
+        self._Cr_r = 2j*a*m + 6*radius - 6*M
+        self._B_r = 4*M*radius
+        self._Cv_r = (4*radius + 6*M).astype(complex)
+        self._Cv_mu = 4j*a*mu
         # V = (2*mu - m)^2 / (1 - mu^2) - 2; ghost mu lie outside (-1,1) so
         # denominator is nonzero everywhere (no division by zero)
-        self.V = (2*MU - m)**2 / (1 - MU**2) - 2
+        self._V_mu = (2*mu - m)**2 / (1 - mu**2) - 2
+
+        def radial_2d(values):
+            return np.broadcast_to(values[None, :], grid.shape).astype(complex)
+
+        def angular_2d(values):
+            return np.broadcast_to(values[:, None], grid.shape).astype(complex)
+
+        self.Sigma = (radius[None, :]**2 + a**2 * mu[:, None]**2).astype(complex)
+        self.Delta = radial_2d(self._Delta_r)
+        self.A     = self.Sigma + 2*M*radial_2d(radius)
+        self.invA  = 1.0 / self.A
+        self.Cv    = radial_2d(self._Cv_r) + angular_2d(self._Cv_mu)
+        self.Cr    = radial_2d(self._Cr_r)
+        self.B     = radial_2d(self._B_r)
+        self.V     = angular_2d(self._V_mu)
 
         self.one_sided_horizon = one_sided_horizon
         self.r_plus = M + np.sqrt(max(M**2 - a**2, 0.0))
@@ -122,6 +146,8 @@ class TeukolskyRHS:
         if backend not in ("numpy", "numba", "cuda"):
             raise ValueError(f"backend must be 'numpy', 'numba' or 'cuda', got {backend!r}")
         self.backend = backend
+        if backend != "numpy":
+            self._check_ghost_width_for_compiled_backend()
         if backend == "numba":
             self._setup_numba()
         elif backend == "cuda":
@@ -130,55 +156,51 @@ class TeukolskyRHS:
 
     def _factored_coefficients(self):
         """(Delta_r, Cr_r, invA, B_r, Cv_r, Cv_mu, V_mu) for the compiled
-        backends, checked against the 2D arrays of the numpy path."""
-        g = self.grid
-        c = lambda a: np.ascontiguousarray(a, dtype=complex)
-        # Factored coefficients: Delta, Cr, B depend on r only, V on mu
-        # only, Cv = (4r + 6M) + 4i a mu, and A = Sigma + 2Mr is real.
-        R, MU = g.r, g._mu
-        M, a, m = self.M, self.a, self.m
-        Delta_r = R**2 - 2*M*R + a**2
-        Cr_r = (2j*a*m + 6*R - 6*M).astype(complex)
-        B_r = 4*M*R
-        Cv_r = (4*R + 6*M).astype(complex)
-        Cv_mu = (4j*a*MU).astype(complex)
-        V_mu = (2*MU - m)**2 / (1 - MU**2) - 2
-        invA = 1.0 / (R[None, :]**2 + a**2 * MU[:, None]**2 + 2*M*R[None, :])
-        # the factored forms must equal the 2D arrays the numpy path uses
-        assert np.allclose(Delta_r[None, :], self.Delta, rtol=1e-14, atol=0)
-        assert np.allclose(Cr_r[None, :], self.Cr, rtol=1e-14, atol=1e-14)
-        assert np.allclose(B_r[None, :], self.B, rtol=1e-14, atol=0)
-        assert np.allclose(Cv_r[None, :] + Cv_mu[:, None], self.Cv, rtol=1e-14, atol=1e-14)
-        assert np.allclose(V_mu[:, None], self.V, rtol=1e-14, atol=1e-14)
-        assert np.allclose(invA, self.invA, rtol=1e-14, atol=0)
-        f = lambda x: np.ascontiguousarray(x, dtype=float)
-        return (f(Delta_r), c(Cr_r), f(invA), f(B_r), c(Cv_r), c(Cv_mu), f(V_mu))
+        backends: the radial and angular factors of the coefficients, and
+        1/A as a real 2D array (A = Sigma + 2Mr is real)."""
+        return (_as_contiguous_real(self._Delta_r),
+                _as_contiguous_complex(self._Cr_r),
+                _as_contiguous_real(self.invA.real),
+                _as_contiguous_real(self._B_r),
+                _as_contiguous_complex(self._Cv_r),
+                _as_contiguous_complex(self._Cv_mu),
+                _as_contiguous_real(self._V_mu))
+
+    def _check_ghost_width_for_compiled_backend(self):
+        """The compiled kernels fill and use two ghost columns (order 2) or
+        three (order 4) on each side unconditionally; narrower ghost widths
+        would index outside the arrays."""
+        needed = 2 if self.grid.order == 2 else 3
+        if self.grid.ghost < needed:
+            raise ValueError(
+                f"backend={self.backend!r} needs ghost >= {needed} at "
+                f"order={self.grid.order} (got ghost={self.grid.ghost}); "
+                "use backend='numpy' or the default ghost width.")
 
     def _setup_numba(self):
         from . import _numba_rhs
         self._nb = _numba_rhs
-        g = self.grid
-        sh = g.shape
-        self._P = np.zeros(sh, dtype=complex)
-        self._Q = np.zeros(sh, dtype=complex)
-        c = lambda a: np.ascontiguousarray(a, dtype=complex)
+        grid = self.grid
+        self._P = np.zeros(grid.shape, dtype=complex)
+        self._Q = np.zeros(grid.shape, dtype=complex)
         self._nb_coef = self._factored_coefficients()
-        self._nb_inv_drdx = np.ascontiguousarray(1.0 / g.drdx, dtype=float)
-        self._A = np.zeros(sh, dtype=complex)
-        self._Fp = np.zeros(sh, dtype=complex)
-        self._Fv = np.zeros(sh, dtype=complex)
-        self._nb_ratio = np.ascontiguousarray(g.d2rdx2 / g.drdx, dtype=float)
+        self._nb_inv_drdx = _as_contiguous_real(1.0 / grid.drdx)
+        self._A = np.zeros(grid.shape, dtype=complex)
+        self._Fp = np.zeros(grid.shape, dtype=complex)
+        self._Fv = np.zeros(grid.shape, dtype=complex)
+        self._nb_ratio = _as_contiguous_real(grid.d2rdx2 / grid.drdx)
+        unused_matrix = np.zeros((1, 1), dtype=complex)
         if self.spectral_mu:
-            self._nb_ang = c(self.ang_matrix)
-            self._nb_filt = (c(self.filter_matrix) if self.filter_matrix is not None
-                             else np.zeros((1, 1), dtype=complex))
+            self._nb_ang = _as_contiguous_complex(self.ang_matrix)
+            self._nb_filt = (_as_contiguous_complex(self.filter_matrix)
+                             if self.filter_matrix is not None else unused_matrix)
             self._nb_dmu = 0.0
         else:
-            self._nb_ang = np.zeros((1, 1), dtype=complex)
-            self._nb_filt = np.zeros((1, 1), dtype=complex)
-            self._nb_dmu = float(g.dmu)
-        self._nb_mu = np.ascontiguousarray(g._mu, dtype=float)
-        self._nb_r_out = float(g.r[g.ghost + g.Nr - 1])
+            self._nb_ang = unused_matrix
+            self._nb_filt = unused_matrix
+            self._nb_dmu = float(grid.dmu)
+        self._nb_mu = _as_contiguous_real(grid._mu)
+        self._nb_r_out = float(grid.r[grid.ghost + grid.Nr - 1])
 
     def rhs_into(self, psi, v, dpsi, dv):
         """numba backend: write (d_t psi, d_t v) into dpsi, dv."""
