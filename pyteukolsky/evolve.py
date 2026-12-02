@@ -87,7 +87,7 @@ class SnapshotWriter:
                  r_save_max=None, dtype=np.complex64, save_v=False):
         g = self.grid = grid
         if interior_only:
-            mu0, mu1 = g.ghost, g.ghost + g.Nmu
+            mu0, mu1 = g.ghost_mu, g.ghost_mu + g.Nmu
             r0, r1 = g.ghost, g.ghost + g.Nr
         else:
             mu0, mu1 = 0, g.shape[0]
@@ -240,19 +240,43 @@ class Evolution:
     # Detectors
     # ------------------------------------------------------------------
 
-    def add_detector(self, r_extract):
+    def add_detector(self, r_extract, npoints=2):
         """Register an extraction radius for waveform recording.
 
-        Linear interpolation in r between the two nearest interior grid
-        points.  The recorded quantity is psi(t, r_extract, mu_j) for
-        all interior angular cells j.
+        npoints=2 (default): linear interpolation in r between the two
+        nearest interior grid points.  npoints > 2 (even): Lagrange
+        interpolation in the uniform coordinate x over the npoints nearest
+        interior points, accurate to O(dx^npoints); use 6 or more with
+        order=4 so the interpolation does not limit the waveform.  The
+        recorded quantity is psi(t, r_extract, mu_j) for all interior
+        angular points j.
 
         Parameters
         ----------
         r_extract : float
             Physical extraction radius (must be inside the grid).
+        npoints : int
+            Interpolation stencil width.
         """
         g = self.grid
+        if npoints != 2:
+            if npoints < 2 or npoints % 2 or npoints > g.Nr:
+                raise ValueError(f"npoints must be even, 2..Nr; got {npoints}")
+            x_int = g._x[g.ghost:g.ghost + g.Nr]
+            xe = float(g.x_of_r(r_extract))
+            i_lo = int(np.searchsorted(x_int, xe)) - npoints // 2
+            i_lo = int(np.clip(i_lo, 0, g.Nr - npoints))
+            xs = x_int[i_lo:i_lo + npoints]
+            w = np.ones(npoints)
+            for j in range(npoints):
+                for k in range(npoints):
+                    if k != j:
+                        w[j] *= (xe - xs[k]) / (xs[j] - xs[k])
+            idx = g.ghost + i_lo + np.arange(npoints)
+            self._detectors.append((r_extract, idx, w))
+            self.waveforms[r_extract] = np.empty((0, g.Nmu), dtype=complex)
+            self.waveforms_v[r_extract] = np.empty((0, g.Nmu), dtype=complex)
+            return
         r_int = g.r[g.ghost:g.ghost + g.Nr]  # interior r, shape (Nr,)
         idx = int(np.searchsorted(r_int, r_extract))
         idx = int(np.clip(idx, 1, g.Nr - 1))
@@ -297,10 +321,18 @@ class Evolution:
             dt_r  = np.where(c_r2  > 0,
                              dr_local[np.newaxis, :] / np.sqrt(c_r2),
                              np.inf)
-            dt_mu = np.where(c_mu2 > 0,
-                             g.dmu / np.sqrt(c_mu2),
-                             np.inf)
+            if g.angular_mode == "fd":
+                dt_mu = np.where(c_mu2 > 0,
+                                 g.dmu / np.sqrt(c_mu2),
+                                 np.inf)
 
+        if g.angular_mode == "spectral":
+            # The angular operator has eigenvalues ang_eig (<= 0); the
+            # fastest angular oscillation has omega^2 = max|ang_eig| / A.
+            # RK4 is stable for |omega dt| < 2.8; use 2 as the unit.
+            lam = float(np.max(np.abs(eq.ang_eig)))
+            dt_mu = (2.0 * np.sqrt(A_int / max(lam, 1e-300))
+                     if lam > 0 else np.full_like(A_int, np.inf))
         return cfl * float(np.minimum(dt_r, dt_mu).min())
 
     # ------------------------------------------------------------------
@@ -366,7 +398,7 @@ class Evolution:
         self._last_record_every = record_every
 
         g = self.grid
-        mu_sl = slice(g.ghost, g.ghost + g.Nmu)
+        mu_sl = slice(g.ghost_mu, g.ghost_mu + g.Nmu)
 
         t_list = []
         w_lists = {r: [] for r, *_ in self._detectors}
@@ -380,12 +412,18 @@ class Evolution:
 
             if step_count % record_every == 0:
                 t_list.append(self.t)
-                for r_ext, ai0, ai1, w0, w1 in self._detectors:
-                    psi_mu = (w0 * self.psi[mu_sl, ai0]
-                            + w1 * self.psi[mu_sl, ai1])
+                for det in self._detectors:
+                    if len(det) == 3:
+                        r_ext, idx, w = det
+                        psi_mu = self.psi[mu_sl][:, idx] @ w
+                        v_mu = self.v[mu_sl][:, idx] @ w
+                    else:
+                        r_ext, ai0, ai1, w0, w1 = det
+                        psi_mu = (w0 * self.psi[mu_sl, ai0]
+                                + w1 * self.psi[mu_sl, ai1])
+                        v_mu = w0 * self.v[mu_sl, ai0] + w1 * self.v[mu_sl, ai1]
                     w_lists[r_ext].append(psi_mu.copy())
-                    wv_lists[r_ext].append(w0 * self.v[mu_sl, ai0]
-                                         + w1 * self.v[mu_sl, ai1])
+                    wv_lists[r_ext].append(v_mu)
 
             if snapshot_every is not None and step_count % snapshot_every == 0:
                 if snapshot_writer is not None:
@@ -425,6 +463,8 @@ class Evolution:
             M=eq.M, a=eq.a, m=eq.m,
             Nr=g.Nr, Nmu=g.Nmu, rmin=g.rmin, rmax=g.rmax,
             order=g.order, ghost=g.ghost,
+            rmap=g.rmap, r_transition=g.r_transition,
+            angular=g.angular_mode,
             dissipation=eq.dissipation,
             one_sided_horizon=eq.one_sided_horizon,
             cfl=getattr(self, '_last_cfl', None),
@@ -461,13 +501,15 @@ class Evolution:
         eq = self.rhs_obj
         data = {
             'times':   np.asarray(self.times),
-            'mu_grid': g._mu[g.ghost:g.ghost + g.Nmu],  # interior mu only
+            'mu_grid': g.mu_interior,                   # interior mu only
             'Nmu':     np.array(g.Nmu),
             'M':       np.array(eq.M),
             'a':       np.array(eq.a),
             'm':       np.array(eq.m),
             't_current': np.array(self.t),
         }
+        if g.angular_mode == "spectral":
+            data['mu_weights'] = g.mu_weights
         for r_ext, *_ in self._detectors:
             data[f'waveform_{r_ext:.6f}'] = np.asarray(self.waveforms[r_ext])
         if provenance:

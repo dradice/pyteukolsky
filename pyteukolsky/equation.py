@@ -21,7 +21,8 @@ import numpy as np
 
 
 class TeukolskyRHS:
-    def __init__(self, grid, M, a, m, dissipation=0.0, one_sided_horizon=False):
+    def __init__(self, grid, M, a, m, dissipation=0.0, one_sided_horizon=False,
+                 angular_filter=0.0, angular_filter_order=16):
         """
         Parameters
         ----------
@@ -34,6 +35,11 @@ class TeukolskyRHS:
             the first interior column outside r_+, so the exterior domain
             never reads ghost or inside-horizon interior data (real excision;
             see README "Inner (excision)"). Default False (opt-in).
+        angular_filter : spectral angular grid only. Damping rate (1/M)
+            applied to the highest basis function; basis function n is
+            damped at rate angular_filter * (n / (Nmu - 1))**angular_filter_order.
+            Replaces the Kreiss-Oliger term in mu. Default 0 (off).
+        angular_filter_order : even exponent of that profile (default 16).
         """
         self.grid = grid
         self.M = M
@@ -41,6 +47,24 @@ class TeukolskyRHS:
         self.m = m
         self.dissipation = dissipation
         self.parity = (-1) ** m
+        self.angular_filter = angular_filter
+        self.angular_filter_order = angular_filter_order
+
+        self.spectral_mu = (grid.angular_mode == "spectral")
+        if self.spectral_mu:
+            if grid.m != m:
+                raise ValueError(f"grid was built for m={grid.m}, equation has m={m}")
+            if grid.spin != -2:
+                raise ValueError("the mode equation is for spin -2")
+            # d/dmu[(1-mu^2) d/dmu] - V acting on _{-2}Y_lm gives
+            # -(l-2)(l+3) _{-2}Y_lm (V as below, for every m).
+            ell = grid.ell
+            self.ang_eig = -(ell - 2.0) * (ell + 3.0)
+            self.ang_matrix = grid.modal_operator(self.ang_eig).astype(complex)
+            n = np.arange(grid.Nmu)
+            prof = (n / max(grid.Nmu - 1, 1)) ** angular_filter_order
+            self.filter_matrix = (grid.modal_operator(-angular_filter * prof)
+                                  .astype(complex) if angular_filter > 0 else None)
 
         R  = grid.R.astype(complex)
         MU = grid.MU.astype(complex)
@@ -113,8 +137,12 @@ class TeukolskyRHS:
 
         psi_rr  = g.drr(psi)
         psi_r   = g.dr(psi)
-        ang_psi = g.angular(psi)
         v_r     = g.dr(v)
+        if self.spectral_mu:
+            # whole angular part, angular(psi) - V psi, in one operator
+            ang_psi = self.ang_matrix @ psi
+        else:
+            ang_psi = g.angular(psi) - self.V * psi
 
         if self.one_sided_horizon:
             # Override at i_exc (order=2) or i_exc and i_exc+1 (order=4) --
@@ -125,7 +153,7 @@ class TeukolskyRHS:
                 psi_rr[:, i] = g.drr_onesided(psi, i)
                 v_r[:, i]    = g.dr_onesided(v, i)
 
-        L = self.Delta * psi_rr + self.Cr * psi_r + ang_psi - self.V * psi
+        L = self.Delta * psi_rr + self.Cr * psi_r + ang_psi
 
         dpsi_dt = v.copy()
         dv_dt   = self.invA * (L + self.B * v_r + self.Cv * v)
@@ -151,7 +179,14 @@ class TeukolskyRHS:
                 ko_width = self._n_excision_cols + 1
                 Qp[:, i:i + ko_width] = 0.0
                 Qv[:, i:i + ko_width] = 0.0
-            dpsi_dt += Qp + g.ko_dissipation_mu(psi, eps)
-            dv_dt   += Qv + g.ko_dissipation_mu(v,   eps)
+            dpsi_dt += Qp
+            dv_dt   += Qv
+            if not self.spectral_mu:
+                dpsi_dt += g.ko_dissipation_mu(psi, eps)
+                dv_dt   += g.ko_dissipation_mu(v,   eps)
+
+        if self.spectral_mu and self.filter_matrix is not None:
+            dpsi_dt += self.filter_matrix @ psi
+            dv_dt   += self.filter_matrix @ v
 
         return dpsi_dt, dv_dt

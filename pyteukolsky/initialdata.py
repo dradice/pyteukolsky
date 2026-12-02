@@ -55,10 +55,12 @@ def swsh(spin, ell, m, mu):
     kmin = max(0, mp - m)
     kmax = min(ell + mp, ell - m)
 
-    prefactor = np.sqrt(
+    # float() before the sqrt: the exact integer product exceeds 64 bits for
+    # moderate ell, and np.sqrt of a Python int that large fails.
+    prefactor = np.sqrt(float(
         factorial(ell + mp) * factorial(ell - mp)
         * factorial(ell + m) * factorial(ell - m)
-    )
+    ))
 
     d = np.zeros_like(mu)
     for k in range(kmin, kmax + 1):
@@ -66,7 +68,7 @@ def swsh(spin, ell, m, mu):
                  * factorial(ell - m - k) * factorial(k - mp + m))
         p_c = 2 * ell - 2 * k + mp - m
         p_s = 2 * k - mp + m
-        d = d + (-1.0)**k * (prefactor / denom) * c2**p_c * s2**p_s
+        d = d + (-1.0)**k * (prefactor / float(denom)) * c2**p_c * s2**p_s
 
     norm = np.sqrt((2 * ell + 1) / (4.0 * np.pi))
     return norm * d

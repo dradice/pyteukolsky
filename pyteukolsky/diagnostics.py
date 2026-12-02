@@ -55,8 +55,12 @@ def psi4_kinnersley(psi_m, r, mu, M, a, m, phi=0.0):
     return psi_m * np.exp(1j * m * phi) * Delta**2 / zeta**4
 
 
-def project_swsh(psi_mu, mu, swsh_profile):
-    """Project psi_mu onto a SWSH profile using midpoint-rule quadrature.
+def project_swsh(psi_mu, mu, swsh_profile, weights=None):
+    """Project psi_mu onto a SWSH profile.
+
+    weights=None: midpoint rule on the uniform staggered grid (dmu from mu).
+    Otherwise sum_j psi_j conj(Y_j) weights_j; pass grid.mu_weights, which
+    on the spectral angular grid makes the projection exact.
 
     Parameters
     ----------
@@ -71,6 +75,8 @@ def project_swsh(psi_mu, mu, swsh_profile):
     -------
     ndarray shape (...), complex — the projected amplitude(s).
     """
+    if weights is not None:
+        return np.sum(psi_mu * np.conj(swsh_profile) * weights, axis=-1)
     dmu = mu[1] - mu[0]
     return np.sum(psi_mu * np.conj(swsh_profile), axis=-1) * dmu
 

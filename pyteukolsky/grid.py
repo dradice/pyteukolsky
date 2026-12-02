@@ -1,12 +1,25 @@
 """
 Grid: coordinates, finite-difference operators, and ghost-cell fills.
 
-Radial coordinate: uniform x with the logarithmic map r = M * exp(x), so
-  drdx = r, d2rdx2 = r.
-This stretches the grid geometrically in r, giving fine resolution near the
-horizon and a coarse far zone.
-Angular coordinate: staggered uniform mu = cos(theta) in (-1, 1),
-  mu_j = -1 + (j - 0.5) * dmu, j = 1..Nmu.
+Radial coordinate: uniform x with one of two maps r(x).
+  rmap="log" (default): r = M * exp(x), so drdx = d2rdx2 = r. The grid is
+    geometric in r: fine near the horizon, coarse far away (cell r*dx).
+  rmap="loguniform": x = ln(r/M) + r/r_transition, so
+    drdx = r r_t / (r + r_t),  d2rdx2 = drdx * r_t^2 / (r + r_t)^2.
+    Log-like (cell ~ r*dx) for r << r_t and uniform (cell ~ r_t*dx) for
+    r >> r_t, so waves keep a fixed number of points per wavelength out to
+    large radii.
+Angular coordinate mu = cos(theta), one of two discretizations.
+  angular="fd" (default): staggered uniform cells,
+    mu_j = -1 + (j - 0.5) * dmu, j = 1..Nmu, 2nd-order flux-form operator,
+    pole-reflection ghost rows.
+  angular="spectral": Nmu Gauss-Jacobi nodes for the weight
+    (1-mu)^alpha (1+mu)^beta with alpha = |m + s|, beta = |m - s| (s = -2).
+    The basis is the spin-weighted harmonics _sY_lm, l = l_min .. l_min+Nmu-1,
+    which are (1-mu)^(alpha/2) (1+mu)^(beta/2) P_n^(alpha,beta)(mu) up to
+    normalization; quadrature on these nodes is exact for products of basis
+    functions, so the modal transform and the l-projections are exact.
+    There are no angular ghost rows (ghost_mu = 0).
 
 Ghost width is 2 cells per side in each direction for order=2 (default),
 3 cells per side for order=4 (opt-in radial finite differences). The
@@ -17,10 +30,31 @@ angular operator (`angular`,
 """
 
 import numpy as np
+from scipy.special import roots_jacobi, eval_jacobi
+
+
+def _r_of_x_loguniform(x, M, r_t):
+    """Invert x = ln(r/M) + r/r_t for r (monotone in x).
+
+    With y = r/r_t and z = x + ln(M/r_t): ln y + y = z. Newton on u = ln y,
+    g(u) = u + e^u - z (convex, increasing), started to the right of the
+    root, converges monotonically and never overflows.
+    """
+    z = np.asarray(x, dtype=float) + np.log(M / r_t)
+    u = np.where(z <= 1.0, z, np.log(np.maximum(z, 1.0)) + 1.0)
+    for _ in range(100):
+        eu = np.exp(u)
+        du = (u + eu - z) / (1.0 + eu)
+        u = u - du
+        if np.max(np.abs(du)) < 1e-15 * max(1.0, float(np.max(np.abs(u)))):
+            break
+    return r_t * np.exp(u)
 
 
 class Grid:
-    def __init__(self, rmin, rmax, Nmu, Nr, ghost=None, M=1.0, order=2):
+    def __init__(self, rmin, rmax, Nmu, Nr, ghost=None, M=1.0, order=2,
+                 rmap="log", r_transition=None, angular="fd", m=None,
+                 spin=-2):
         """
         Parameters
         ----------
@@ -36,6 +70,13 @@ class Grid:
         order      : radial finite-difference order, 2 (default) or 4.
                      order=4 is additive/opt-in -- see grid.py module
                      docstring.
+        rmap       : "log" (default) or "loguniform" (see module docstring)
+        r_transition : radius r_t where "loguniform" turns from log to
+                     uniform spacing; the far-zone cell is r_t * dx.
+        angular    : "fd" (default) or "spectral" (see module docstring)
+        m          : azimuthal mode number; required for angular="spectral"
+                     (the nodes and basis depend on it)
+        spin       : spin weight of the field (default -2)
         """
         if order not in (2, 4):
             raise ValueError(f"order must be 2 or 4, got {order!r}")
@@ -48,17 +89,32 @@ class Grid:
                 "4th-order Kreiss-Oliger 6th-difference operator reaches "
                 "+/-3 cells."
             )
+        if rmap not in ("log", "loguniform"):
+            raise ValueError(f"rmap must be 'log' or 'loguniform', got {rmap!r}")
+        if rmap == "loguniform" and not (r_transition and r_transition > 0):
+            raise ValueError("rmap='loguniform' needs r_transition > 0")
+        if angular not in ("fd", "spectral"):
+            raise ValueError(f"angular must be 'fd' or 'spectral', got {angular!r}")
+        if angular == "spectral" and m is None:
+            raise ValueError("angular='spectral' needs the azimuthal number m")
+        self.rmap = rmap
+        self.r_transition = r_transition if rmap == "loguniform" else None
+        self.angular_mode = angular
+        self.m = m
+        self.spin = spin
         self.order = order
         self.ghost = ghost
+        # Angular ghost width: same as radial for "fd", none for "spectral".
+        self.ghost_mu = ghost if angular == "fd" else 0
         self.Nr = Nr
         self.Nmu = Nmu
         self.M = M
         self.rmin = rmin
         self.rmax = rmax
 
-        # --- radial coordinate (log map r = M exp(x)) ---
-        xmin = np.log(rmin / M)
-        xmax = np.log(rmax / M)
+        # --- radial coordinate, uniform in x ---
+        xmin = self.x_of_r(rmin)
+        xmax = self.x_of_r(rmax)
         self.dx = (xmax - xmin) / Nr
 
         # x array including ghosts: Nr + 2*ghost cells
@@ -68,30 +124,117 @@ class Grid:
         x_hi = x_int[-1] + np.arange(1, g + 1) * self.dx
         self._x = np.concatenate([x_lo, x_int, x_hi])
 
-        self.r = M * np.exp(self._x)      # shape (Nr + 2g,)
-        self.drdx = self.r                 # dr/dx = r for log map
-        self.d2rdx2 = self.r               # d^2r/dx^2 = r for log map
+        self.r = self.r_of_x(self._x)     # shape (Nr + 2g,)
+        if rmap == "log":
+            self.drdx = self.r             # dr/dx = r for log map
+            self.d2rdx2 = self.r           # d^2r/dx^2 = r for log map
+        else:
+            rt = self.r_transition
+            self.drdx = self.r * rt / (self.r + rt)
+            self.d2rdx2 = self.drdx * rt**2 / (self.r + rt)**2
 
         # Physical radial cell width at interior cells, used by the CFL
-        # condition: dr_local = drdx * dx = r * dx for the log map.
-        self.dr_cell = self.r[g : g + Nr] * self.dx   # shape (Nr,)
+        # condition: dr_local = drdx * dx.
+        self.dr_cell = self.drdx[g : g + Nr] * self.dx   # shape (Nr,)
 
-        # --- angular coordinate (staggered, uniform in mu) ---
-        self.dmu = 2.0 / Nmu
-        mu_int = -1.0 + (np.arange(1, Nmu + 1) - 0.5) * self.dmu
-        mu_lo = mu_int[0] - np.arange(g, 0, -1) * self.dmu
-        mu_hi = mu_int[-1] + np.arange(1, g + 1) * self.dmu
-        self._mu = np.concatenate([mu_lo, mu_int, mu_hi])
+        # --- angular coordinate ---
+        if angular == "fd":
+            # staggered, uniform in mu
+            self.dmu = 2.0 / Nmu
+            mu_int = -1.0 + (np.arange(1, Nmu + 1) - 0.5) * self.dmu
+            mu_lo = mu_int[0] - np.arange(g, 0, -1) * self.dmu
+            mu_hi = mu_int[-1] + np.arange(1, g + 1) * self.dmu
+            self._mu = np.concatenate([mu_lo, mu_int, mu_hi])
+            # midpoint-rule weights for integrals over mu
+            self.mu_weights = np.full(Nmu, self.dmu)
+        else:
+            self.dmu = None
+            self._setup_spectral_mu()
 
         # 2D meshes (angular index along axis 0, radial along axis 1)
         self.MU, self.R = np.meshgrid(self._mu, self.r, indexing='ij')
 
         # Slice selecting interior (non-ghost) cells
-        self.interior = (slice(g, g + Nmu), slice(g, g + Nr))
+        gm = self.ghost_mu
+        self.interior = (slice(gm, gm + Nmu), slice(g, g + Nr))
+
+    # ------------------------------------------------------------------
+    # Coordinate maps
+    # ------------------------------------------------------------------
+
+    def x_of_r(self, r):
+        """Computational coordinate x for physical radius r."""
+        r = np.asarray(r, dtype=float)
+        x = np.log(r / self.M)
+        if self.rmap == "loguniform":
+            x = x + r / self.r_transition
+        return x
+
+    def r_of_x(self, x):
+        """Physical radius r for computational coordinate x."""
+        if self.rmap == "log":
+            return self.M * np.exp(x)
+        return _r_of_x_loguniform(x, self.M, self.r_transition)
 
     @property
     def shape(self):
-        return (self.Nmu + 2 * self.ghost, self.Nr + 2 * self.ghost)
+        return (self.Nmu + 2 * self.ghost_mu, self.Nr + 2 * self.ghost)
+
+    @property
+    def mu_interior(self):
+        """Interior mu points, shape (Nmu,)."""
+        return self._mu[self.ghost_mu:self.ghost_mu + self.Nmu]
+
+    # ------------------------------------------------------------------
+    # Spectral angular basis
+    # ------------------------------------------------------------------
+
+    def _setup_spectral_mu(self):
+        """Gauss-Jacobi nodes and the orthonormal _sY_lm basis on them.
+
+        Builds
+          _mu         : nodes, ascending, shape (Nmu,)
+          mu_weights  : w_k such that sum_k w_k f(mu_k) g(mu_k) equals
+                        int_{-1}^{1} f g dmu exactly for f, g in the basis
+          ell         : l of each basis function, shape (Nmu,)
+          _Ybasis     : (Nmu, Nmu), column n = basis function n at the
+                        nodes, normalized so 2 pi sum_k w_k Y_n Y_n' = delta
+                        (the normalization of _sY_lm on the sphere)
+          _to_modes   : (Nmu, Nmu) with c = _to_modes @ f
+        """
+        N, m, s = self.Nmu, self.m, self.spin
+        alpha, beta = abs(m + s), abs(m - s)   # (1-mu)^alpha (1+mu)^beta
+        x, wq = roots_jacobi(N, alpha, beta)
+        order = np.argsort(x)
+        x, wq = x[order], wq[order]
+        W = (1.0 - x)**alpha * (1.0 + x)**beta
+        self._mu = x
+        self.mu_weights = wq / W
+        self.ell = max(abs(m), abs(s)) + np.arange(N)
+        env = np.sqrt(W)
+        Y = np.empty((N, N))
+        for n in range(N):
+            Y[:, n] = env * eval_jacobi(n, alpha, beta, x)
+        # normalize with the (exact) quadrature
+        norm = np.sqrt(2.0 * np.pi * np.sum(self.mu_weights[:, None] * Y**2, axis=0))
+        Y /= norm[None, :]
+        self._Ybasis = Y
+        self._to_modes = 2.0 * np.pi * Y.T * self.mu_weights[None, :]
+
+    def modal_operator(self, diag):
+        """Matrix (Nmu, Nmu) acting on mu-columns that multiplies basis
+        function n by diag[n] (spectral angular grid only)."""
+        if self.angular_mode != "spectral":
+            raise RuntimeError("modal_operator needs angular='spectral'")
+        return self._Ybasis @ (np.asarray(diag)[:, None] * self._to_modes)
+
+    def to_modes(self, f):
+        """Basis coefficients of f along axis 0 (spectral grid only)."""
+        return self._to_modes @ f
+
+    def from_modes(self, c):
+        """Field values at the nodes from basis coefficients."""
+        return self._Ybasis @ c
 
     # ------------------------------------------------------------------
     # Finite-difference operators
@@ -271,7 +414,9 @@ class Grid:
         South pole (mu = -1): ghost cells at indices 0..g-1 mirror g..2g-1.
         North pole (mu = +1): ghost cells at n..n+g-1 mirror n-g..n-1.
         """
-        g = self.ghost
+        g = self.ghost_mu
+        if g == 0:
+            return f
         n = self.Nmu + g   # first northern ghost index
 
         # South-pole ghosts: mu < -1
