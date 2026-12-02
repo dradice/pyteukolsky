@@ -341,6 +341,9 @@ class Evolution:
 
     def step(self, dt):
         """Advance state (psi, v) by one RK4 step of size dt."""
+        if getattr(self.rhs_obj, "backend", "numpy") == "numba":
+            self._step_numba(dt)
+            return
         rhs = self.rhs_obj.rhs
 
         k1p, k1v = rhs(self.psi, self.v)
@@ -351,6 +354,29 @@ class Evolution:
         self.psi += (dt / 6.0) * (k1p + 2*k2p + 2*k3p + k4p)
         self.v   += (dt / 6.0) * (k1v + 2*k2v + 2*k3v + k4v)
         self.t   += dt
+
+    def _step_numba(self, dt):
+        """RK4 with preallocated buffers and the fused numba RHS."""
+        eq = self.rhs_obj
+        nb = eq._nb
+        if getattr(self, "_rk_buf", None) is None or self._rk_buf[0].shape != self.psi.shape:
+            self._rk_buf = [np.zeros(self.psi.shape, dtype=complex) for _ in range(10)]
+            self.psi = np.ascontiguousarray(self.psi, dtype=complex)
+            self.v = np.ascontiguousarray(self.v, dtype=complex)
+        k1p, k1v, k2p, k2v, k3p, k3v, k4p, k4v, yp, yv = self._rk_buf
+        eq.rhs_into(self.psi, self.v, k1p, k1v)
+        nb.axpy_into(yp, self.psi, k1p, 0.5 * dt)
+        nb.axpy_into(yv, self.v, k1v, 0.5 * dt)
+        eq.rhs_into(yp, yv, k2p, k2v)
+        nb.axpy_into(yp, self.psi, k2p, 0.5 * dt)
+        nb.axpy_into(yv, self.v, k2v, 0.5 * dt)
+        eq.rhs_into(yp, yv, k3p, k3v)
+        nb.axpy_into(yp, self.psi, k3p, dt)
+        nb.axpy_into(yv, self.v, k3v, dt)
+        eq.rhs_into(yp, yv, k4p, k4v)
+        nb.rk4_combine(self.psi, k1p, k2p, k3p, k4p, dt)
+        nb.rk4_combine(self.v, k1v, k2v, k3v, k4v, dt)
+        self.t += dt
 
     # ------------------------------------------------------------------
     # Main evolution loop
@@ -466,6 +492,7 @@ class Evolution:
             rmap=g.rmap, r_transition=g.r_transition,
             angular=g.angular_mode,
             dissipation=eq.dissipation,
+            backend=getattr(eq, "backend", "numpy"),
             one_sided_horizon=eq.one_sided_horizon,
             cfl=getattr(self, '_last_cfl', None),
             dt=getattr(self, '_last_dt', None),

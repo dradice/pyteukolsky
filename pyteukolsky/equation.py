@@ -22,7 +22,7 @@ import numpy as np
 
 class TeukolskyRHS:
     def __init__(self, grid, M, a, m, dissipation=0.0, one_sided_horizon=False,
-                 angular_filter=0.0, angular_filter_order=16):
+                 angular_filter=0.0, angular_filter_order=16, backend="numpy"):
         """
         Parameters
         ----------
@@ -40,6 +40,9 @@ class TeukolskyRHS:
             damped at rate angular_filter * (n / (Nmu - 1))**angular_filter_order.
             Replaces the Kreiss-Oliger term in mu. Default 0 (off).
         angular_filter_order : even exponent of that profile (default 16).
+        backend : "numpy" (default, the reference implementation) or
+            "numba" (one fused compiled kernel, pyteukolsky/_numba_rhs.py;
+            same interior result to round-off, output ghost cells zero).
         """
         self.grid = grid
         self.M = M
@@ -114,6 +117,74 @@ class TeukolskyRHS:
         # inward of i_exc).
         self._n_excision_cols = 1 if grid.order == 2 else 2
 
+        if backend not in ("numpy", "numba"):
+            raise ValueError(f"backend must be 'numpy' or 'numba', got {backend!r}")
+        self.backend = backend
+        if backend == "numba":
+            self._setup_numba()
+
+    def _setup_numba(self):
+        from . import _numba_rhs
+        self._nb = _numba_rhs
+        g = self.grid
+        sh = g.shape
+        self._P = np.zeros(sh, dtype=complex)
+        self._Q = np.zeros(sh, dtype=complex)
+        c = lambda a: np.ascontiguousarray(a, dtype=complex)
+        # Factored coefficients: Delta, Cr, B depend on r only, V on mu
+        # only, Cv = (4r + 6M) + 4i a mu, and A = Sigma + 2Mr is real.
+        R, MU = g.r, g._mu
+        M, a, m = self.M, self.a, self.m
+        Delta_r = R**2 - 2*M*R + a**2
+        Cr_r = (2j*a*m + 6*R - 6*M).astype(complex)
+        B_r = 4*M*R
+        Cv_r = (4*R + 6*M).astype(complex)
+        Cv_mu = (4j*a*MU).astype(complex)
+        V_mu = (2*MU - m)**2 / (1 - MU**2) - 2
+        invA = 1.0 / (R[None, :]**2 + a**2 * MU[:, None]**2 + 2*M*R[None, :])
+        # the factored forms must equal the 2D arrays the numpy path uses
+        assert np.allclose(Delta_r[None, :], self.Delta, rtol=1e-14, atol=0)
+        assert np.allclose(Cr_r[None, :], self.Cr, rtol=1e-14, atol=1e-14)
+        assert np.allclose(B_r[None, :], self.B, rtol=1e-14, atol=0)
+        assert np.allclose(Cv_r[None, :] + Cv_mu[:, None], self.Cv, rtol=1e-14, atol=1e-14)
+        assert np.allclose(V_mu[:, None], self.V, rtol=1e-14, atol=1e-14)
+        assert np.allclose(invA, self.invA, rtol=1e-14, atol=0)
+        f = lambda x: np.ascontiguousarray(x, dtype=float)
+        self._nb_coef = (f(Delta_r), c(Cr_r), f(invA), f(B_r), c(Cv_r),
+                         c(Cv_mu), f(V_mu))
+        self._nb_inv_drdx = np.ascontiguousarray(1.0 / g.drdx, dtype=float)
+        self._A = np.zeros(sh, dtype=complex)
+        self._Fp = np.zeros(sh, dtype=complex)
+        self._Fv = np.zeros(sh, dtype=complex)
+        self._nb_ratio = np.ascontiguousarray(g.d2rdx2 / g.drdx, dtype=float)
+        if self.spectral_mu:
+            self._nb_ang = c(self.ang_matrix)
+            self._nb_filt = (c(self.filter_matrix) if self.filter_matrix is not None
+                             else np.zeros((1, 1), dtype=complex))
+            self._nb_dmu = 0.0
+        else:
+            self._nb_ang = np.zeros((1, 1), dtype=complex)
+            self._nb_filt = np.zeros((1, 1), dtype=complex)
+            self._nb_dmu = float(g.dmu)
+        self._nb_mu = np.ascontiguousarray(g._mu, dtype=float)
+        self._nb_r_out = float(g.r[g.ghost + g.Nr - 1])
+
+    def rhs_into(self, psi, v, dpsi, dv):
+        """numba backend: write (d_t psi, d_t v) into dpsi, dv."""
+        g = self.grid
+        D, Cr, invA, B, Cv_r, Cv_mu, V = self._nb_coef
+        self._nb.rhs_kernel(
+            psi, v, self._P, self._Q, dpsi, dv, self._A, self._Fp, self._Fv,
+            D, Cr, invA, B, Cv_r, Cv_mu, V,
+            self._nb_inv_drdx, self._nb_ratio,
+            g.ghost, g.ghost_mu, g.Nr, g.Nmu, g.order, float(g.dx),
+            float(self.parity),
+            self.spectral_mu, self._nb_ang, self._nb_filt,
+            self.spectral_mu and self.filter_matrix is not None,
+            self._nb_mu, self._nb_dmu,
+            bool(self.one_sided_horizon), int(self.i_exc),
+            int(self._n_excision_cols), float(self.dissipation), self._nb_r_out)
+
     def rhs(self, psi, v):
         """Return (dpsi_dt, dv_dt) for state (psi, v).
 
@@ -125,6 +196,13 @@ class TeukolskyRHS:
         -------
         (dpsi_dt, dv_dt) : complex128 arrays of shape grid.shape
         """
+        if self.backend == "numba":
+            dpsi = np.empty_like(psi, dtype=complex)
+            dv = np.empty_like(v, dtype=complex)
+            self.rhs_into(np.ascontiguousarray(psi, dtype=complex),
+                          np.ascontiguousarray(v, dtype=complex), dpsi, dv)
+            return dpsi, dv
+
         g = self.grid
 
         psi = psi.copy()
