@@ -159,20 +159,25 @@ def window_chebyshev_profile(coefficients, r, r_inner, r_outer):
 
     Parameters
     ----------
-    coefficients : array_like, shape (n_radial,)
+    coefficients : array_like, shape (n_radial,), real or complex
     r            : ndarray of radii (any shape)
-    r_inner, r_outer : float, support of the profile
+    r_inner, r_outer : float, support of the profile (r_inner < r_outer)
 
     Returns
     -------
-    (profile, d_profile_dr), ndarrays of the shape of r.
+    (profile, d_profile_dr), ndarrays of the shape of r; complex if the
+    coefficients are.
     """
+    if not r_inner < r_outer:
+        raise ValueError(f"need r_inner < r_outer, got {r_inner} and {r_outer}")
     r = np.asarray(r, dtype=float)
+    coefficients = np.asarray(coefficients)
     half_width = 0.5 * (r_outer - r_inner)
     x = (r - r_inner) / half_width - 1.0
     inside = np.abs(x) < 1.0
-    profile = np.zeros_like(r)
-    slope = np.zeros_like(r)
+    value_type = np.result_type(coefficients.dtype, float)
+    profile = np.zeros(r.shape, dtype=value_type)
+    slope = np.zeros(r.shape, dtype=value_type)
     xi = x[inside]
     window = np.exp(1.0 - 1.0 / (1.0 - xi**2))
     window_slope = window * (-2.0 * xi / (1.0 - xi**2) ** 2)          # dW/dx
@@ -198,8 +203,14 @@ def mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer,
     grid  : Grid
     ells  : sequence of l values (length n_ell)
     m     : azimuthal number
-    psi_coefficients, v_coefficients : arrays of shape (n_ell, n_radial)
+    psi_coefficients, v_coefficients : arrays of shape (n_ell, n_radial),
+        real or complex. All zeros for v gives time-symmetric data.
     r_inner, r_outer : float, radial support (keep r_inner outside the horizon)
+
+    On the spectral angular grid the data must be representable: m has to be
+    the grid's m, and every l one of the grid's basis functions (grid.ell);
+    otherwise a ValueError is raised, because the grid would hold a different
+    function (an l above the basis shows up as the lower l of the basis).
 
     Returns
     -------
@@ -209,26 +220,36 @@ def mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer,
     v_coefficients = np.atleast_2d(v_coefficients)
     if psi_coefficients.shape[0] != len(ells) or v_coefficients.shape[0] != len(ells):
         raise ValueError("coefficient arrays need one row per l in ells")
-    psi = np.zeros(grid.shape)
-    v = np.zeros(grid.shape)
+    if grid.angular_mode == "spectral":
+        if m != grid.m:
+            raise ValueError(f"the spectral angular grid was built for m={grid.m}, got m={m}")
+        missing = [ell for ell in ells if ell not in grid.ell]
+        if missing:
+            raise ValueError(f"l={missing} not in the grid's angular basis "
+                             f"(l = {int(grid.ell[0])}..{int(grid.ell[-1])}); increase Nmu")
+    psi = np.zeros(grid.shape, dtype=complex)
+    v = np.zeros(grid.shape, dtype=complex)
     for ell, psi_row, v_row in zip(ells, psi_coefficients, v_coefficients):
         angular = swsh(spin, ell, m, grid.MU)
         psi += window_chebyshev_profile(psi_row, grid.R, r_inner, r_outer)[0] * angular
         v += window_chebyshev_profile(v_row, grid.R, r_inner, r_outer)[0] * angular
-    return psi.astype(complex), v.astype(complex)
+    return psi, v
 
 
 def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
-                     ell_amplitudes=None, seed=None, spin=-2):
-    """Random initial data: mode_data with independent Gaussian coefficients
+                     ell_amplitudes=None, v_amplitude=1.0, seed=None, spin=-2):
+    """Random initial data: mode_data with independent real Gaussian coefficients
 
-        psi_coefficients[l, k], v_coefficients[l, k] ~ N(0, 1) * s_l * exp(-k / decay),
+        psi_coefficients[l, k] ~ N(0, 1) * s_l * exp(-k / decay),
+        v_coefficients[l, k]   ~ N(0, 1) * s_l * exp(-k / decay) * v_amplitude,
 
     k = 0 .. n_radial - 1. `decay` sets how fast the Chebyshev spectrum falls
     off (larger: rougher data), `ell_amplitudes` the scale s_l of each l
-    (default 1). The highest degree n_radial - 1 fixes the finest radial
-    scale, about (r_outer - r_inner) / n_radial, so choose n_radial for the
-    grid spacing in the support.
+    (default 1; one value per l in ells), and `v_amplitude` the size of
+    v = d_t psi relative to psi (0 gives time-symmetric data). The highest
+    degree n_radial - 1 fixes the finest radial scale, about
+    (r_outer - r_inner) / n_radial, so choose n_radial for the grid spacing
+    in the support.
 
     Returns
     -------
@@ -238,9 +259,12 @@ def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
     """
     generator = np.random.default_rng(seed)
     ell_scale = np.ones(len(ells)) if ell_amplitudes is None else np.asarray(ell_amplitudes, float)
+    if ell_scale.shape != (len(ells),):
+        raise ValueError(f"ell_amplitudes needs one value per l in ells ({len(ells)}), "
+                         f"got shape {ell_scale.shape}")
     spectrum = ell_scale[:, None] * np.exp(-np.arange(n_radial) / decay)[None, :]
     psi_coefficients = generator.standard_normal((len(ells), n_radial)) * spectrum
-    v_coefficients = generator.standard_normal((len(ells), n_radial)) * spectrum
+    v_coefficients = generator.standard_normal((len(ells), n_radial)) * spectrum * v_amplitude
     psi, v = mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer, spin)
     coefficients = dict(psi=psi_coefficients, v=v_coefficients, ells=tuple(ells), m=m,
                         r_inner=r_inner, r_outer=r_outer, spin=spin)

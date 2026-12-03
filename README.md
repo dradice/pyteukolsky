@@ -473,10 +473,15 @@ will need.
 - `mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer)` —
   $\psi = \sum_\ell W(r)\sum_k c^\psi_{\ell k}T_k(x)\,{_{-2}Y_{\ell m}}(\mu)$ and
   $v=\partial_t\psi$ likewise with $c^v_{\ell k}$; the data are rebuilt exactly
-  from the coefficient arrays, shape `(len(ells), n_radial)`.
+  from the coefficient arrays, shape `(len(ells), n_radial)`, real or complex
+  (all-zero $c^v$ gives time-symmetric data). On the spectral angular grid it
+  raises if `m` is not the grid's or an $\ell$ is outside the grid's basis
+  (`grid.ell`), since the grid would then hold a different function.
 - `random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
-  ell_amplitudes=None, seed=None)` — `mode_data` with independent coefficients
-  $c_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$; returns `(psi, v,
+  ell_amplitudes=None, v_amplitude=1.0, seed=None)` — `mode_data` with
+  independent real coefficients
+  $c^\psi_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$ and $c^v_{\ell k}$
+  the same times `v_amplitude` (0 for time-symmetric data); returns `(psi, v,
   coefficients)`, where `coefficients` holds everything needed to call `mode_data`
   again. Keep `r_inner` outside the horizon.
 

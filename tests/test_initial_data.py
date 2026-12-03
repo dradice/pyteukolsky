@@ -96,3 +96,46 @@ def test_random_mode_data_spectrum_and_ell_scale():
     draws = np.concatenate([coefficients[key][[0, 2]] for key in ("psi", "v")])
     standardised = draws * np.exp(np.arange(n_radial) / decay)[None, :]
     assert 0.6 < np.std(standardised) < 1.4
+
+
+def test_complex_coefficients_keep_their_imaginary_part():
+    grid = spectral_grid()
+    coefficients = np.array([[1.0 + 2.0j, -0.5j, 0.25]])
+    psi, v = mode_data(grid, (3,), AZIMUTHAL, coefficients, 1j * coefficients, R_INNER, R_OUTER)
+    projector = 2 * np.pi * grid.mu_weights * swsh(-2, 3, AZIMUTHAL, grid.mu_interior)
+    expected, slope = window_chebyshev_profile(coefficients[0], grid.r, R_INNER, R_OUTER)
+    assert np.iscomplexobj(expected) and np.iscomplexobj(slope)
+    assert np.max(np.abs(expected.imag)) > 0
+    assert np.max(np.abs(projector @ psi - expected)) < 1e-12 * np.max(np.abs(expected))
+    assert np.max(np.abs(projector @ v - 1j * expected)) < 1e-12 * np.max(np.abs(expected))
+
+
+def test_support_needs_inner_radius_below_outer_radius():
+    for r_outer in (R_INNER, R_INNER - 1.0):
+        with pytest.raises(ValueError, match="r_inner < r_outer"):
+            window_chebyshev_profile([1.0], np.linspace(1.0, 30.0, 10), R_INNER, r_outer)
+
+
+def test_spectral_grid_rejects_data_it_cannot_hold():
+    """An l outside the grid's basis, or another m, would be stored as a
+    different function, so mode_data refuses it."""
+    grid = Grid(1.9, 60.0, Nmu=4, Nr=50, order=4, angular="spectral", m=AZIMUTHAL)   # l = 2..5
+    with pytest.raises(ValueError, match="angular basis"):
+        mode_data(grid, (7,), AZIMUTHAL, [[1.0]], [[0.0]], R_INNER, R_OUTER)
+    with pytest.raises(ValueError, match="built for m"):
+        mode_data(grid, (3,), 1, [[1.0]], [[0.0]], R_INNER, R_OUTER)
+    mode_data(grid, (2, 5), AZIMUTHAL, [[1.0], [1.0]], [[0.0], [0.0]], R_INNER, R_OUTER)
+
+
+def test_random_mode_data_checks_ell_amplitudes_and_scales_v():
+    grid = spectral_grid()
+    with pytest.raises(ValueError, match="ell_amplitudes"):
+        random_mode_data(grid, ELLS, AZIMUTHAL, 4, R_INNER, R_OUTER, ell_amplitudes=[5.0])
+    _, v, coefficients = random_mode_data(grid, ELLS, AZIMUTHAL, 6, R_INNER, R_OUTER,
+                                          v_amplitude=0.0, seed=5)
+    assert np.all(coefficients["v"] == 0.0) and np.all(v == 0.0)       # time-symmetric
+    _, _, unit = random_mode_data(grid, ELLS, AZIMUTHAL, 6, R_INNER, R_OUTER, seed=5)
+    _, _, tripled = random_mode_data(grid, ELLS, AZIMUTHAL, 6, R_INNER, R_OUTER,
+                                     v_amplitude=3.0, seed=5)
+    assert np.array_equal(tripled["psi"], unit["psi"])
+    assert np.allclose(tripled["v"], 3.0 * unit["v"])
