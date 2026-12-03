@@ -49,8 +49,10 @@ class TeukolskyRHS:
             Replaces the Kreiss-Oliger term in mu. Default 0 (off).
         angular_filter_order : even exponent of that profile (default 16).
         backend : "numpy" (default, the reference implementation) or
-            "numba" (one fused compiled kernel, pyteukolsky/_numba_rhs.py;
-            same interior result to round-off, output ghost cells zero), or
+            "numba" (the whole right-hand side in one compiled loop over the
+            grid, pyteukolsky/_numba_rhs.py; agrees with numpy to round-off
+            at interior points, and leaves the ghost cells of the output
+            zero), or
             "cuda" (numba.cuda kernels, pyteukolsky/_cuda_rhs.py; the state
             stays on the GPU inside Evolution.advance).
         """

@@ -342,18 +342,20 @@ class Evolution:
 
         dt_filter = np.inf
         if g.angular_mode == "spectral":
-            # The angular operator has eigenvalues ang_eig (<= 0); the
+            # The angular operator has eigenvalues ang_eig (<= 0), so the
             # fastest angular oscillation has omega^2 = max|ang_eig| / A.
-            # RK4 is stable for |omega dt| < 2.8; use 2 as the unit.
+            # RK4 is stable for |omega dt| < 2.8. We take dt = 2/omega as the
+            # step for cfl = 1, a margin below that limit, as for dt_r.
             max_angular_eigenvalue = float(np.max(np.abs(eq.ang_eig)))
             if max_angular_eigenvalue > 0:
                 dt_mu = 2.0 * np.sqrt(A_int / max_angular_eigenvalue)
             else:
                 dt_mu = np.full_like(A_int, np.inf)
-            # The modal filter damps basis functions at rates up to
-            # max_filter_rate; RK4 is stable for |rate dt| < 2.8 on the
-            # negative real axis. Same unit of 2. (With one node the only
-            # mode is not damped and there is no limit.)
+            # The angular filter damps each harmonic at a fixed rate, at
+            # most max_filter_rate. RK4 is stable for damping with
+            # rate * dt < 2.8; again dt = 2/rate is the step for cfl = 1.
+            # (With one node the single harmonic is not damped, so there is
+            # no limit.)
             if eq.max_filter_rate > 0:
                 dt_filter = 2.0 / eq.max_filter_rate
         return cfl * min(float(np.minimum(dt_r, dt_mu).min()), dt_filter)
@@ -404,7 +406,8 @@ class Evolution:
         self._last_t_final = self.t
 
     def _step_numba(self, dt):
-        """RK4 with preallocated buffers and the fused numba RHS."""
+        """One RK4 step with the numba right-hand side. The arrays for
+        the stages are allocated on the first call and reused."""
         eq = self.rhs_obj
         kernels = eq._nb
         shape = self.psi.shape

@@ -1,11 +1,12 @@
 """
 Compiled Numba kernel for TeukolskyRHS.rhs (backend="numba").
 
-Computes what the numpy path in equation.py computes. The kernel reuses
-preallocated arrays for the ghost-filled fields and the modal products, then
-combines the spatial terms point by point in the interior loops:
+Computes what the numpy code in equation.py computes. Arrays for the fields
+with ghost cells and for the angular terms on the spectral grid are allocated
+once and reused; all spatial terms are then added point by point in one loop
+over the interior:
 
-  1. copy (psi, v) into work buffers and fill their ghost cells
+  1. copy (psi, v) into arrays with ghost cells and fill the ghost cells
      (radial extrapolation, then angular pole reflection for angular="fd");
   2. radial derivatives with the order-2 or order-4 centered stencils, the
      one-sided override on the excision columns, the angular operator
@@ -128,8 +129,9 @@ def _modal_apply(matrix, field, out, Nmu, padded_columns):
 def _prepare_rhs_buffers(psi, v, P, Q, dpsi, dv, angular_buffer, filtered_psi,
                          filtered_v, ghost_width, angular_ghost_width, Nr, Nmu,
                          order, parity, spectral, ang_matrix, filt_matrix, use_filter):
-    """Ghost-filled copies P, Q of the state, zeroed outputs, and (spectral)
-    the modal products of the angular operator and the filter."""
+    """Copies P, Q of the state with their ghost cells filled, zeroed
+    outputs, and, on the spectral grid, the angular operator and the angular
+    filter applied to P and Q (matrix products over mu)."""
     padded_columns = psi.shape[1]
     P[:, :] = psi
     Q[:, :] = v
@@ -149,10 +151,10 @@ def _regular_o4_spectral(P, Q, dpsi, dv, angular_buffer, filtered_psi, filtered_
                          Delta_r, Cr_r, invA, B_r, Cv_r, Cv_mu,
                          inv_drdx, ratio, Nmu, regular_start, regular_stop,
                          dx, eps, use_filter):
-    """Same arithmetic as rhs_kernel on the regular columns, for order 4 and
-    the spectral angular grid. The loop uses centered fourth-order stencils
-    throughout this column range; dissipation and filtering are uniform
-    settings for the whole loop, so the compiler can vectorize it."""
+    """Same arithmetic as rhs_kernel, for order 4 with the spectral angular
+    grid, on the columns away from both boundaries. Every point in this range
+    uses the same centered fourth-order stencils and the same dissipation, so
+    the loop has no branches and compiles to faster code."""
     first_derivative_scale = 1.0 / (12.0 * dx)
     second_derivative_scale = 1.0 / (12.0 * dx * dx)
     dissipation_scale = (eps / 64.0) / dx
@@ -209,11 +211,13 @@ def rhs_kernel(psi, v, P, Q, dpsi, dv, angular_buffer, filtered_psi, filtered_v,
                          order, parity, spectral, ang_matrix, filt_matrix, use_filter)
     outer_column = ghost_width + Nr - 1
     masked_ko_start = i_exc
-    masked_ko_stop = i_exc + n_exc + 1        # masked KO columns [start, stop)
+    masked_ko_stop = i_exc + n_exc + 1        # columns [start, stop) next to the
+                                              # excision boundary: no radial KO
 
-    # Regular columns [regular_start, regular_stop): centered stencils,
-    # unmasked KO, not the Sommerfeld column. For order 4 with the spectral
-    # angular grid (the production setting) they use the specialized loop.
+    # Columns [regular_start, regular_stop) are away from both boundaries:
+    # centered stencils, radial KO on, and not the outer (Sommerfeld) column.
+    # For order 4 with the spectral angular grid, the setting used for runs,
+    # they go through the separate loop _regular_o4_spectral.
     use_spectral_fourth_order = (order == 4) and spectral
     regular_start = max(ghost_width, masked_ko_stop) if one_sided else ghost_width
     regular_stop = outer_column

@@ -52,10 +52,13 @@ def swsh(spin, ell, m, mu):
 
     k = min(l+m, l-m, l+m', l-m'), a = |m - m'|, b = 2l - 2k - a and
     lam = m' - m when k = l+m or k = l-m', otherwise 0.  The polynomial is
-    evaluated by its recurrence, so the result stays accurate to round-off
-    for every ell (the alternating factorial sum used before did not).
-    The convention (signs included) is the same as that sum; see
-    tests/test_spectral_grid.py.
+    evaluated by its recurrence, so the result is accurate to round-off for
+    every ell. The explicit alternating sum of factorials used before lost
+    accuracy at high l: for m = 2 the error in the normalisation was 1e-10
+    at l = 30 and 1e-2 at l = 54, and the factorials overflowed at l = 58.
+    The sign
+    convention is the same as that sum's (tests/test_spectral_grid.py
+    compares the two).
 
     Parameters
     ----------
@@ -90,10 +93,11 @@ def swsh(spin, ell, m, mu):
     half_cos = np.sqrt(np.maximum((1.0 + mu) / 2.0, 0.0))   # cos(theta/2)
     log_scale = 0.5 * (_log_binomial(2 * ell - degree, degree + a)
                        - _log_binomial(degree + b, b))
-    # Scale and half-angle powers are combined in log space: separately, the
-    # scale overflows at high l (e.g. l = m = 1100) although the product is
-    # O(1). log(0) = -inf at a pole gives exp(-inf) = 0; a zero exponent
-    # contributes nothing there.
+    # The square-root prefactor and the powers of sin and cos(theta/2) are
+    # multiplied as logarithms: at high l (e.g. l = m = 1100) the prefactor
+    # alone overflows a float, while the product is of order 1. At a pole
+    # log(0) = -inf, so the product is exp(-inf) = 0 when the power is
+    # positive; a zero power is left out and contributes a factor 1.
     with np.errstate(divide="ignore"):
         log_envelope = log_scale
         if a > 0:

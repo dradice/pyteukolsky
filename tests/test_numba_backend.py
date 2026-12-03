@@ -89,7 +89,8 @@ def test_evolution_matches_numpy(angular, m, backend):
 @pytest.mark.skipif(not _cuda_available(), reason="no CUDA device")
 @pytest.mark.parametrize("angular", ["fd", "spectral"])
 def test_cuda_advance_matches_numpy(angular):
-    """Many steps on the device between host copies (Evolution.advance)."""
+    """Many RK4 steps on the GPU without copying the state back in between
+    (Evolution.advance) agree with the numpy steps."""
     m = 2
     final_states = []
     for backend_name in ("numpy", "cuda"):
@@ -127,8 +128,9 @@ def test_advance_rejects_negative_step_count(backend):
 @pytest.mark.skipif(not _cuda_available(), reason="no CUDA device")
 @pytest.mark.parametrize("record_every,snapshot_every", [(1, None), (7, None), (5, 3)])
 def test_cuda_evolve_in_blocks_matches_single_steps(record_every, snapshot_every):
-    """evolve() on CUDA steps on the device between recordings; the waveforms,
-    snapshots and final state agree with single steps (on_step given)."""
+    """evolve() on CUDA takes the steps between two recordings in one block on
+    the GPU. The waveforms, snapshots and final state must agree with a run
+    that takes single steps (which passing on_step forces)."""
     m = 2
     results = []
     for on_step in (None, lambda: None):

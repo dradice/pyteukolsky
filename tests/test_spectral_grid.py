@@ -44,8 +44,9 @@ def test_swsh_matches_wigner_sum_at_low_ell():
 
 
 def test_swsh_high_ell_projects_onto_one_mode():
-    """A represented high harmonic has no weight on the other basis functions
-    (the alternating Wigner sum gave off-mode coefficients ~4e-3 here)."""
+    """A high-l harmonic in the basis projects to zero on all the other basis
+    functions (with the old alternating Wigner sum those projections were
+    about 4e-3)."""
     m, n_nodes, ell = 2, 52, 50
     grid = Grid(1.9, 50.0, Nmu=n_nodes, Nr=20, angular="spectral", m=m)
     coefficients = grid.to_modes(swsh(-2, ell, m, grid.mu_interior))
@@ -231,7 +232,8 @@ def test_spectral_schwarzschild_qnm():
 
 
 def test_swsh_finite_at_high_degree():
-    """Scale and envelope are combined in log space, so l = m = 1100 does not overflow."""
+    """swsh multiplies its prefactor and the sin, cos powers as logarithms, so
+    l = m = 1100 does not overflow."""
     ell = 1100
     value = swsh(-2, ell, ell, np.array([-1.0, 0.0, 0.5, 1.0]))
     assert np.all(np.isfinite(value))
