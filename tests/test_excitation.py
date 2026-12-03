@@ -5,7 +5,9 @@ import pytest
 from pyteukolsky import Grid, TeukolskyRHS, Evolution, mode_data, swsh, window_chebyshev_profile
 from pyteukolsky.excitation import (horizon_series, regular_solution, outgoing_solution,
                                     scaled_wronskian, wronskian_derivative,
-                                    excitation_coefficient)
+                                    excitation_coefficient, mode_data_excitation,
+                                    ringdown_signal, qnm_frequency, find_qnm_frequency,
+                                    SCHWARZSCHILD_QNM_FREQUENCIES)
 
 # Schwarzschild s = -2 QNM frequencies (M = 1, exp(-i omega t)), from the qnm package
 QNM_FREQUENCIES = {
@@ -120,3 +122,119 @@ def test_fundamental_amplitude_matches_evolution_at_finite_radius(ell):
         columns += [np.exp(-1j * omega * t), np.exp(1j * np.conj(omega) * t)]
     fitted = np.linalg.lstsq(np.array(columns).T, signal[window].astype(complex), rcond=None)[0][0]
     assert abs(fitted / predicted - 1) < 5e-4
+
+
+# ----------------------------------------------------------------------
+# Built-in frequencies and the functions for mode_data
+# ----------------------------------------------------------------------
+def test_built_in_frequencies_match_the_reference_values():
+    for ell, reference in QNM_FREQUENCIES.items():
+        for n, omega in enumerate(reference):
+            assert qnm_frequency(ell, n) == omega
+    assert set(SCHWARZSCHILD_QNM_FREQUENCIES) == set(range(2, 9))
+    assert all(len(row) == 6 for row in SCHWARZSCHILD_QNM_FREQUENCIES.values())
+
+
+@pytest.mark.parametrize("ell,n", [(2, 0), (5, 1), (8, 2)])
+def test_find_qnm_frequency_recovers_the_table_from_a_rough_guess(ell, n):
+    """The zero of this module's own p W, started 1% away, is the tabulated
+    frequency: an independent check of the table and of p W."""
+    tabulated = qnm_frequency(ell, n)
+    found = find_qnm_frequency(ell, tabulated * (1.01 + 0.005j))
+    assert abs(found - tabulated) < 1e-9
+
+
+def test_frequency_outside_the_table_needs_the_qnm_package():
+    try:
+        import qnm  # noqa: F401
+    except ImportError:
+        with pytest.raises(ValueError, match="qnm package"):
+            qnm_frequency(9, 0)
+    else:
+        omega = qnm_frequency(9, 0)
+        assert omega.real > qnm_frequency(8, 0).real and -0.1 < omega.imag < -0.09
+
+
+def test_mode_data_excitation_matches_the_basic_function():
+    """The convenience function gives excitation_coefficient of the same data."""
+    r_inner, r_outer = 3.0, 12.0
+    generator = np.random.default_rng(3)
+    psi_coefficients = generator.standard_normal((2, 6))
+    v_coefficients = 0.3 * generator.standard_normal((2, 6))
+    result = mode_data_excitation((2, 3), psi_coefficients, v_coefficients, r_inner, r_outer,
+                                  n_overtones=2)
+    assert result["coefficients"].shape == result["frequencies"].shape == (2, 2)
+    assert result["frequencies"][1, 1] == qnm_frequency(3, 1)
+    r_grid = np.linspace(r_inner, r_outer, 4001)
+    psi0, slope = window_chebyshev_profile(psi_coefficients[1], r_grid, r_inner, r_outer)
+    v0, _ = window_chebyshev_profile(v_coefficients[1], r_grid, r_inner, r_outer)
+    expected = excitation_coefficient(qnm_frequency(3, 1), 3, r_grid, psi0, slope, v0)
+    assert result["coefficients"][1, 1] == expected
+    # real data: the mirror mode has the conjugate coefficient
+    assert np.array_equal(result["mirror_coefficients"], np.conj(result["coefficients"]))
+
+
+def test_excitation_is_linear_and_mirror_coefficients_follow_for_complex_data():
+    """Complex data d = d1 + i d2 with d1, d2 real: C(d) = C(d1) + i C(d2), and
+    the mirror coefficient is conj(C(d1)) + i conj(C(d2))."""
+    r_inner, r_outer = 3.0, 12.0
+    generator = np.random.default_rng(4)
+    real_part = generator.standard_normal((1, 5))
+    imaginary_part = generator.standard_normal((1, 5))
+    zero = np.zeros((1, 5))
+    arguments = dict(r_inner=r_inner, r_outer=r_outer, n_overtones=1)
+    first = mode_data_excitation((2,), real_part, zero, **arguments)["coefficients"][0, 0]
+    second = mode_data_excitation((2,), imaginary_part, zero, **arguments)["coefficients"][0, 0]
+    combined = mode_data_excitation((2,), real_part + 1j * imaginary_part, zero, **arguments)
+    scale = abs(first) + abs(second)
+    assert abs(combined["coefficients"][0, 0] - (first + 1j * second)) < 1e-10 * scale
+    assert abs(combined["mirror_coefficients"][0, 0]
+               - (np.conj(first) + 1j * np.conj(second))) < 1e-10 * scale
+
+
+def test_mode_data_excitation_checks_its_arguments():
+    with pytest.raises(ValueError, match="one row per l"):
+        mode_data_excitation((2, 3), np.ones((1, 4)), np.ones((2, 4)), 3.0, 12.0)
+    with pytest.raises(ValueError, match="r_inner"):
+        mode_data_excitation((2,), np.ones((1, 4)), np.ones((1, 4)), 1.5, 12.0)
+    with pytest.raises(ValueError, match="frequencies must have shape"):
+        mode_data_excitation((2,), np.ones((1, 4)), np.ones((1, 4)), 3.0, 12.0,
+                             n_overtones=2, frequencies=[[0.37 - 0.09j]])
+
+
+def test_ringdown_signal_is_real_for_real_data_and_sums_the_modes():
+    frequencies = np.array([qnm_frequency(2, 0), qnm_frequency(2, 1)])
+    coefficients = np.array([1.0 + 2.0j, -0.5 + 0.1j])
+    times = np.linspace(0.0, 20.0, 50)
+    at_infinity = ringdown_signal(times, 2, frequencies, coefficients, np.conj(coefficients))
+    expected = 2 * np.real(coefficients[0] * np.exp(-1j * frequencies[0] * times)
+                           + coefficients[1] * np.exp(-1j * frequencies[1] * times))
+    assert np.max(np.abs(at_infinity.imag)) < 1e-13 * np.max(np.abs(expected))
+    assert np.allclose(at_infinity.real, expected, rtol=1e-12, atol=0)
+    at_radius = ringdown_signal(times, 2, frequencies[:1], coefficients[:1],
+                                np.conj(coefficients[:1]), radius=30.0)
+    radial = outgoing_solution(complex(frequencies[0]), 2, 30.0)[0]
+    assert np.allclose(at_radius, 2 * np.real(coefficients[0] * radial
+                                              * np.exp(-1j * frequencies[0] * times)))
+
+
+def test_qnm_excitation_script_agrees_with_the_evolved_run(tmp_path):
+    """scripts/random_initial_data.py then scripts/qnm_excitation.py: the
+    predicted n = 0 amplitude at r = 30 agrees with the fit to the run."""
+    import importlib.util
+    import os
+    scripts = os.path.join(os.path.dirname(__file__), "..", "scripts")
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, os.path.join(scripts, name + ".py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    run = load("random_initial_data").main(
+        ["--ells", "2", "--r_outer", "12", "--n_radial", "8", "--seed", "1", "--rmax", "250",
+         "--t_final", "130", "--r_extract", "30", "--stem", str(tmp_path / "run")])
+    output = np.load(load("qnm_excitation").main([run, "--n_overtones", "3"]))
+    assert output["coefficients"].shape == (1, 3)
+    assert abs(output["fitted_l2_r30"] / output["predicted_l2_r30"] - 1) < 2e-3
+    assert output["signal_l2_r30"].shape == output["times"].shape

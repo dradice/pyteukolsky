@@ -54,11 +54,43 @@ integrand behaves as (r - 2)^(2 + 4 Im omega)); for higher overtones the data
 must vanish near the horizon. Data with compact support, as made by
 pyteukolsky.mode_data, give a finite integral at large r.
 """
+from functools import lru_cache
+
 import numpy as np
 from scipy.integrate import solve_ivp
 
+from .initialdata import window_chebyshev_profile
+
 HORIZON_SERIES_RADIUS = 2.6     # sum the horizon series up to here, integrate beyond
 OUTGOING_RAY_LENGTH = 150.0     # length of the complex ray used for R_up
+
+# Schwarzschild s = -2 QNM frequencies omega_n (M = 1, time dependence
+# exp(-i omega t)) for l = 2..8, n = 0..5, from the qnm package, version 0.4.4
+# (Stein 2019). They do not depend on m. tests/test_excitation.py checks that
+# the scaled Wronskian of this module vanishes at them.
+SCHWARZSCHILD_QNM_FREQUENCIES = {
+    2: [0.37367168441804177 - 0.08896231568893546j, 0.34671099687916285 - 0.27391487529123504j,
+        0.30105345461250427 - 0.47827698322307044j, 0.25150496222643026 - 0.7051482024421033j,
+        0.2075145798286828 - 0.9468448909071687j, 0.1692994030698982 - 1.1956080540907499j],
+    3: [0.5994432884374902 - 0.09270304794494749j, 0.5826438030333005 - 0.28129811343504457j,
+        0.5516849007784522 - 0.47909275096696236j, 0.5119619110583373 - 0.6903370959692395j,
+        0.4701740058151432 - 0.9156493925051007j, 0.431386478638837 - 1.1521513621415838j],
+    4: [0.8091783775322389 - 0.09416396098892284j, 0.7966315320345002 - 0.28433434940484015j,
+        0.7727095326067086 - 0.4799081751211629j, 0.7398367300055386 - 0.6839243190178833j,
+        0.7015155092516665 - 0.8982389717591642j, 0.6615724993569992 - 1.1229767535129065j],
+    5: [1.0122953121353508 - 0.09487051608160998j, 1.0022210278905581 - 0.2858173817722631j,
+        0.9826957608084425 - 0.4803284560140747j, 0.9550040061177076 - 0.6805569086496059j,
+        0.9210818438687062 - 0.8881975923884139j, 0.8833357606975248 - 1.1041824639674793j],
+    6: [1.2120098206521313 - 0.0952658458420826j, 1.2035739743887541 - 0.2866499251137486j,
+        1.187073674602162 - 0.48056449278083396j, 1.1632700618510596 - 0.678590980982517j,
+        1.1333241014725928 - 0.8821027711316556j, 1.0987533109658254 - 1.0921150297991853j],
+    7: [1.409735120609322 - 0.09550962927604767j, 1.4024709380296785 - 0.2871640654938363j,
+        1.3881818455078914 - 0.48070920917072035j, 1.3673559256219812 - 0.6773490653099791j,
+        1.3407393954801525 - 0.8781808576850704j, 1.3093280216215475 - 1.0841181013305916j],
+    8: [1.6061937282727141 - 0.09567070102686409j, 1.5998113641356102 - 0.28750402020294014j,
+        1.5872098762383393 - 0.4808041936470615j, 1.568721040934085 - 0.6765161444181036j,
+        1.5448517210956654 - 0.8755246117082113j, 1.516284066538301 - 1.0786121689462476j],
+}
 
 
 def _ode_coefficients(r, omega, ell):
@@ -208,6 +240,7 @@ def scaled_wronskian(omega, ell, r_match=4.0):
             * (inner_value[0] * outer_slope - inner_slope[0] * outer_value))
 
 
+@lru_cache(maxsize=None)
 def wronskian_derivative(omega_n, ell, r_match=4.0, radius=1e-3, n_points=16):
     """d(p W)/d omega at a QNM frequency omega_n, as 1 / (residue of 1/(p W)),
     the residue by the trapezoidal rule on a circle of the given radius."""
@@ -239,3 +272,129 @@ def excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0, r_match=4.0
     C_n exp(-i omega_n u)."""
     return (1j * overlap(omega_n, ell, r_grid, psi0, dpsi0_dr, v0)
             / wronskian_derivative(omega_n, ell, r_match))
+
+
+# ----------------------------------------------------------------------
+# For the data of pyteukolsky.mode_data
+# ----------------------------------------------------------------------
+def qnm_frequency(ell, n):
+    """Schwarzschild s = -2 QNM frequency omega_n of the given l (M = 1): from
+    the built-in table for l = 2..8, n = 0..5, otherwise from the qnm package
+    (optional dependency: pip install "pyteukolsky[qnm]")."""
+    if ell in SCHWARZSCHILD_QNM_FREQUENCIES and 0 <= n < len(SCHWARZSCHILD_QNM_FREQUENCIES[ell]):
+        return SCHWARZSCHILD_QNM_FREQUENCIES[ell][n]
+    try:
+        import qnm
+    except ImportError:
+        raise ValueError(f"no built-in QNM frequency for l={ell}, n={n} (the table has "
+                         f"l = 2..8, n = 0..5); install the qnm package, or pass the "
+                         f"frequencies yourself") from None
+    # the Schwarzschild frequencies do not depend on m; m = min(l, 2) always exists
+    return complex(qnm.modes_cache(s=-2, l=ell, m=min(ell, 2), n=n)(a=0.0)[0])
+
+
+def find_qnm_frequency(ell, guess, tolerance=1e-12, max_iterations=40):
+    """The zero of the scaled Wronskian p W nearest `guess`, by the secant
+    method: a QNM frequency computed by this module alone. For n <= 2 it
+    agrees with the qnm package to 1e-11 or better from a guess 1% off; for
+    higher overtones p W is less accurate and the tolerance may need raising.
+    """
+    previous, current = complex(guess), complex(guess) * (1 + 1e-4)
+    value_previous, value_current = scaled_wronskian(previous, ell), scaled_wronskian(current, ell)
+    for _ in range(max_iterations):
+        step = value_current * (current - previous) / (value_current - value_previous)
+        previous, value_previous = current, value_current
+        current = current - step
+        if abs(step) < tolerance * abs(current):
+            return current
+        value_current = scaled_wronskian(current, ell)
+    raise RuntimeError(f"no zero of p W found near {guess} for l={ell} "
+                       f"to relative tolerance {tolerance}")
+
+
+def mode_data_excitation(ells, psi_coefficients, v_coefficients, r_inner, r_outer,
+                         n_overtones=3, frequencies=None, n_points=4001):
+    """Excitation coefficients of the initial data made by
+    mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer):
+    the same arguments without the grid and m (at a = 0 neither enters).
+
+    Parameters
+    ----------
+    ells, psi_coefficients, v_coefficients, r_inner, r_outer : as in mode_data;
+        the coefficient arrays have shape (len(ells), n_radial), real or complex.
+        With the dictionary c returned by random_mode_data:
+        mode_data_excitation(c["ells"], c["psi"], c["v"], c["r_inner"], c["r_outer"]).
+    n_overtones : number of modes n = 0 .. n_overtones - 1 for each l (default 3).
+    frequencies : optional array (len(ells), n_overtones) of QNM frequencies;
+        default: the built-in table (qnm_frequency).
+    n_points : points of the radial grid on the support for the overlap integral.
+
+    Returns
+    -------
+    dict with
+      "ells"                   the l values,
+      "frequencies"            omega_n, shape (len(ells), n_overtones),
+      "coefficients"           C_n of the mode exp(-i omega_n t), same shape,
+      "mirror_coefficients"    the coefficient of the mirror mode
+                               exp(+i conj(omega_n) t); conj(C_n) for real data.
+
+    The l-coefficient of psi at a radius r outside the support then contains
+        sum_n [ C_n R_up(omega_n, r) exp(-i omega_n t)
+                + C_n^mirror conj(R_up(omega_n, r)) exp(+i conj(omega_n) t) ]
+    (see ringdown_signal).
+    """
+    psi_coefficients = np.atleast_2d(psi_coefficients)
+    v_coefficients = np.atleast_2d(v_coefficients)
+    if psi_coefficients.shape[0] != len(ells) or v_coefficients.shape[0] != len(ells):
+        raise ValueError("coefficient arrays need one row per l in ells")
+    if not 2.0 < r_inner < r_outer:
+        raise ValueError(f"need 2 < r_inner < r_outer (M = 1), got {r_inner} and {r_outer}")
+    if frequencies is None:
+        frequencies = [[qnm_frequency(ell, n) for n in range(n_overtones)] for ell in ells]
+    frequencies = np.array(frequencies, dtype=complex)
+    if frequencies.shape != (len(ells), n_overtones):
+        raise ValueError(f"frequencies must have shape ({len(ells)}, {n_overtones}), "
+                         f"got {frequencies.shape}")
+
+    r_grid = np.linspace(r_inner, r_outer, n_points)
+    coefficients = np.empty(frequencies.shape, dtype=complex)
+    mirror_coefficients = np.empty(frequencies.shape, dtype=complex)
+    for row, ell in enumerate(ells):
+        psi0, dpsi0_dr = window_chebyshev_profile(psi_coefficients[row], r_grid, r_inner, r_outer)
+        v0, _ = window_chebyshev_profile(v_coefficients[row], r_grid, r_inner, r_outer)
+        data_is_real = np.isrealobj(psi0) and np.isrealobj(v0)
+        for n, omega_n in enumerate(frequencies[row]):
+            omega_n = complex(omega_n)
+            coefficients[row, n] = excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0)
+            if data_is_real:
+                mirror_coefficients[row, n] = np.conj(coefficients[row, n])
+            else:
+                # the equation has real coefficients: the mirror coefficient of
+                # the data is the conjugate of C_n of the conjugated data
+                mirror_coefficients[row, n] = np.conj(excitation_coefficient(
+                    omega_n, ell, r_grid, np.conj(psi0), np.conj(dpsi0_dr), np.conj(v0)))
+    return dict(ells=tuple(ells), frequencies=frequencies, coefficients=coefficients,
+                mirror_coefficients=mirror_coefficients)
+
+
+def ringdown_signal(times, ell, frequencies, coefficients, mirror_coefficients, radius=None):
+    """The QNM part of the l-coefficient of psi predicted by the excitation
+    coefficients of one l (one row of the arrays returned by
+    mode_data_excitation).
+
+    radius given: psi_l(t, radius) at a radius outside the support of the data,
+        sum_n [C_n R_up(omega_n, radius) exp(-i omega_n t) + mirror term].
+    radius None: the waveform r psi_l at large r as a function of the retarded
+        time u (pass u as `times`), sum_n [C_n exp(-i omega_n u) + mirror term].
+
+    The prompt response and the late-time tail are not part of this sum; it
+    describes the signal once the whole of the data has scattered.
+    """
+    times = np.asarray(times, dtype=float)
+    signal = np.zeros(times.shape, dtype=complex)
+    for omega_n, c_n, c_mirror in zip(frequencies, coefficients, mirror_coefficients):
+        omega_n = complex(omega_n)
+        radial = 1.0 if radius is None else outgoing_solution(omega_n, ell, radius)[0]
+        signal += c_n * radial * np.exp(-1j * omega_n * times)
+        signal += c_mirror * np.conj(radial) * np.exp(1j * np.conj(omega_n) * times)
+    return signal

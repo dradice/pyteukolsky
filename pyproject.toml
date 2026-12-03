@@ -18,6 +18,7 @@ dependencies = [
 numba = ["numba>=0.59"]   # backend="numba" and backend="cuda" (the latter also needs an NVIDIA GPU)
 plot = ["matplotlib>=3.6"]
 sympy = ["sympy>=1.18"]
+qnm = ["qnm>=0.4"]          # QNM frequencies beyond the built-in table (excitation.py)
 dev = ["pytest>=7"]
 
 [tool.setuptools.packages.find]
