@@ -48,8 +48,11 @@ checks (CHECK 1) that the mode equation above is the exact $e^{im\varphi}$
 reduction of the 3D equation the code evolves, (CHECK 2) that the latter
 descends from the full $\psi_4$ Teukolsky equation, and (CHECK 3) that the
 angular operator and potential reduce to the rational-in-$\mu$ forms used in the
-code (below). **Treat this script as the source of truth for every
-coefficient.**
+code (below). CHECK 4 checks the $1/r$ fall-off of $\psi_4$ extracted from
+$\psi_m$; CHECK 5 that the angular operator has eigenvalue $-(\ell-2)(\ell+3)$
+on $_{-2}Y_{\ell m}$ (used by the spectral angular grid); CHECK 6 the
+derivatives of the log-uniform radial map. **Treat this script as the source
+of truth for every coefficient.**
 
 ## Installation & requirements
 
@@ -66,7 +69,11 @@ Optional extras:
 pip install "pyteukolsky[plot]"   # matplotlib — for scripts/run_example.py
 pip install "pyteukolsky[sympy]"  # sympy>=1.18 — for scripts/check_equations.py
 pip install "pyteukolsky[dev]"    # pytest — to run the test suite
+pip install "pyteukolsky[numba]"  # numba — for backend="numba" and backend="cuda"
 ```
+
+`backend="cuda"` also needs an NVIDIA GPU with a working driver and CUDA
+toolkit for `numba.cuda` (see [Backends](#backends)).
 
 Then import the package:
 
@@ -97,8 +104,9 @@ sim.add_detector(30.0)
 sim.evolve(t_final=140.0, cfl=0.45)
 
 # Project the detector mu-profile onto _{-2}Y_{2m}, then fit the ringdown
-mu = grid._mu[grid.ghost : grid.ghost + grid.Nmu]
-psi_22 = project_swsh(sim.waveforms[30.0], mu, swsh(-2, 2, m, mu))
+mu = grid.mu_interior
+psi_22 = project_swsh(sim.waveforms[30.0], mu, swsh(-2, 2, m, mu),
+                      weights=grid.mu_weights)
 omega_R, omega_I = fit_qnm_frequency(sim.times, psi_22.real,
                                      t_start=90.0, t_end=130.0)
 print(f"Mω = {M*omega_R:.4f} + {M*omega_I:.4f}i")
@@ -115,18 +123,40 @@ the horizon $r_+=M+\sqrt{M^2-a^2}$ ($r_+=2M$ for Schwarzschild) so that *every
 interior cell* sits outside $r_+$. Placing interior cells inside the horizon
 (e.g. $r_{\rm min}=1.5\,M$) lands them where the $C_v/A$ coefficient is
 positive-real, producing slow exponential growth that leaks through the
-centered-difference stencil.
+centered-difference stencil. Passing `one_sided_horizon=True` to
+`TeukolskyRHS` removes this restriction (see
+[Boundary conditions](#boundary-conditions)).
+
+**Same run, higher accuracy.** The opt-in options below give 4th-order radial
+differences, a log-uniform radial map, a spectral angular grid, 6-point
+detector interpolation and a compiled backend:
+
+```python
+grid = Grid(rmin=1.9, rmax=300.0, Nmu=8, Nr=500, M=M, order=4,
+            rmap="loguniform", r_transition=20.0, angular="spectral", m=m)
+rhs  = TeukolskyRHS(grid, M, a, m, dissipation=0.1, one_sided_horizon=True,
+                    backend="numba")          # or "numpy" (default) or "cuda"
+sim  = Evolution(rhs)
+sim.set_state(gaussian_pulse(grid, r0=10.0, sigma_r=2.0, ell=2, m=m), 0.0)
+sim.add_detector(30.0, npoints=6)
+sim.evolve(t_final=130.0, cfl=0.4)
+```
+
+The projection and fit are the same as above; `grid.mu_weights` makes the
+projection exact on the spectral grid.
 
 ## Running the code
 
 ```bash
-# Symbolic equation check (source of truth) — expect two "IDENTICAL" reports
+# Symbolic equation check (source of truth): CHECK 1-2 report "IDENTICAL",
+# CHECK 3-6 report "OK"
 python scripts/check_equations.py
 
 # End-to-end demo: ringdown of a Gaussian pulse, with figures and animations
 python scripts/run_example.py
 
-# Test suite (73 tests)
+# Test suite (243 tests; the 92 in test_numba_backend.py need numba, and 46
+# of those also need a CUDA GPU; tests without them are skipped)
 pytest
 ```
 
@@ -187,8 +217,18 @@ then **rational in $\mu$** — no transcendental functions appear (CHECK 3).
   coarse in the far zone. Built from $r_\min$, $r_\max$, $N_r$; the map
   derivatives satisfy $r'(x)=r''(x)=r$. The domain runs from $r_\min$ *inside*
   the horizon to a large $r_\max$, with ghost cells extending the uniform-$x$
-  array at both ends. Radial derivatives use 2nd-order centered stencils in $x$
-  mapped to $r$ by the chain rule, $\partial_r f = r'(x)^{-1}\partial_x f$.
+  array at both ends. Radial derivatives use 2nd-order (default) or 4th-order
+  (`order=4`) centered stencils in $x$ mapped to $r$ by the chain rule,
+  $\partial_r f = r'(x)^{-1}\partial_x f$ and
+  $\partial_r^2 f = [\partial_x^2 f - (r''/r')\,\partial_x f]/r'^2$.
+
+- **Radial, log-uniform (opt-in, `rmap="loguniform"`).** The map
+  $x=\ln(r/M)+r/r_t$ with a transition radius `r_transition` $=r_t$ keeps log
+  spacing ($\approx r\,\Delta x$) for $r\ll r_t$ and becomes uniform
+  ($\approx r_t\,\Delta x$) for $r\gg r_t$, so outgoing waves keep a fixed number
+  of points per wavelength out to large extraction radii. Here
+  $r'(x)=r\,r_t/(r+r_t)$ and $r''(x)=r'(x)\,r_t^2/(r+r_t)^2$; $r(x)$ is found by
+  Newton iteration (`Grid.r_of_x`, inverse `Grid.x_of_r`).
 
 - **Angular.** A uniform, *staggered* grid in $\mu$:
   $\mu_j=-1+(j-\tfrac12)\,\Delta\mu$, $\Delta\mu=2/N_\mu$, covering
@@ -196,9 +236,25 @@ then **rational in $\mu$** — no transcendental functions appear (CHECK 3).
   $1/(1-\mu^2)$ potential is singular; regularity there is imposed through ghost
   cells (below). The angular operator is discretized in flux form, evaluating
   $(1-\mu^2)$ at cell faces $\mu_{j\pm1/2}$ for a compact, conservative stencil.
+  This angular operator is always 2nd order.
 
-Ghost width is **2** cells per side per direction (one for the 2nd-order
-stencils, two to support Kreiss–Oliger dissipation).
+- **Angular, spectral (opt-in, `angular="spectral"`, needs `m`).** $N_\mu$
+  Gauss–Jacobi nodes for the weight $(1-\mu)^{|m-2|}(1+\mu)^{|m+2|}$, which is
+  the pole behaviour of $_{-2}Y_{\ell m}$. The basis is $_{-2}Y_{\ell m}$ for
+  $\ell=\max(|m|,2),\dots$, built from Jacobi polynomials, and the whole angular
+  part $\partial_\mu[(1-\mu^2)\partial_\mu]-V$ is applied as one matrix that
+  multiplies each basis function by $-(\ell-2)(\ell+3)$ (CHECK 5). The
+  quadrature weights `Grid.mu_weights` integrate products of basis functions
+  exactly. For $a=0$ the $\ell$ modes do not couple and the angular
+  discretization is exact; for $a\neq0$ choose $N_\mu$ a few beyond the highest
+  $\ell$ that matters. Use `Grid.to_modes` / `Grid.from_modes` to move between
+  node values and $\ell$ coefficients.
+
+Radial ghost width is **2** cells per side for `order=2` (one for the stencils,
+two for Kreiss–Oliger dissipation) and **3** for `order=4`. The finite-difference
+angular grid uses the same width; the spectral angular grid has no angular
+ghost cells (`Grid.ghost_mu = 0`). Slice the interior with `Grid.interior` or
+`Grid.mu_interior`, not with `Grid.ghost` in the $\mu$ direction.
 
 ### Boundary conditions
 
@@ -212,22 +268,25 @@ stencils, two to support Kreiss–Oliger dissipation).
   $r_+$ with a one-sided (outward-only) form, so that column — and hence the
   whole exterior domain — never reads a value from inside the horizon.
 - **Outer (Sommerfeld).** An outgoing/radiative condition
-  ($\partial_t\psi\approx-\partial_r\psi-\psi/r$) is applied via the outer radial
-  ghosts. It is exact only as $r\to\infty$; choose $r_\max$ so reflections arrive
-  after the physics of interest.
+  ($\partial_t\psi\approx-\partial_r\psi-\psi/r$, and the same for $v$) replaces
+  the evolution equation at the outermost interior column, inside
+  `TeukolskyRHS.rhs`. It is exact only as $r\to\infty$; choose $r_\max$ so
+  reflections arrive after the physics of interest.
 - **Poles ($\mu=\pm1$).** Angular ghosts are filled by reflection across the
   pole with a parity factor $p$: $\psi(\mu_{\rm ghost})=p\,\psi(\mu_{\rm mirror})$.
   For a spin-weight $s=-2$, azimuthal-$m$ field the parity is $p=(-1)^{m}$. This
   is confirmed correct for $\ell=m=2$: the Schwarzschild and Kerr QNM frequencies
   are recovered only with $p=+1$ ([Validation](#validation)); forcing $p=-1$
-  shifts the frequency out of tolerance.
+  shifts the frequency out of tolerance. The spectral angular grid needs no
+  pole condition: its basis functions already have the right behaviour there.
 
 ### Time integration & stability
 
 Classic explicit **RK4**. The time step follows from the local characteristic
 speeds of the principal part, $c_r=\sqrt{\Delta/A}$ and
 $c_\mu=\sqrt{(1-\mu^2)/A}$, with radial cell width
-$\Delta r_{\rm local}=r'(x)\,\Delta x=r\,\Delta x$ (stored as `Grid.dr_cell`):
+$\Delta r_{\rm local}=r'(x)\,\Delta x$ (stored as `Grid.dr_cell`; $=r\,\Delta x$
+on the log map):
 
 ```math
 \Delta t = \mathrm{CFL}\cdot \min_{\rm grid}\;\min\!\Big(\frac{\Delta r_{\rm local}}{c_r},\; \frac{\Delta\mu}{c_\mu}\Big),
@@ -235,6 +294,12 @@ $\Delta r_{\rm local}=r'(x)\,\Delta x=r\,\Delta x$ (stored as `Grid.dr_cell`):
 ```
 
 The angular bound is tightest near the equator ($\mu=0$).
+
+On the spectral angular grid the angular bound is instead
+$\Delta t_\mu = 2\sqrt{A/\lambda_{\max}}$, where $\lambda_{\max}=\max_\ell
+(\ell-2)(\ell+3)$ is the largest angular eigenvalue magnitude, and the angular
+filter (below) adds $\Delta t \le 2/\gamma_{\max}$ for its largest damping
+rate $\gamma_{\max}$; the CFL factor multiplies the smallest of these limits.
 
 ### Dissipation (optional)
 
@@ -246,7 +311,36 @@ Q f_i = -\frac{\varepsilon}{16}\,\big(f_{i-2} - 4f_{i-1} + 6f_i - 4f_{i+1} + f_{
 \qquad \varepsilon\in[0,1),
 ```
 
-scaled by the grid spacing; $\varepsilon=0$ disables it (default).
+scaled by the grid spacing; $\varepsilon=0$ disables it (default). With
+`order=4` the radial operator is the 6th difference,
+$+\tfrac{\varepsilon}{64}(f_{i-3}-6f_{i-2}+15f_{i-1}-20f_i+15f_{i+1}-6f_{i+2}+f_{i+3})$
+(note the sign). With `one_sided_horizon=True` the radial dissipation is
+switched off on the columns next to the horizon, so it does not read values
+from inside it.
+
+The spectral angular grid has no Kreiss–Oliger term in $\mu$. Instead,
+`TeukolskyRHS(..., angular_filter=gamma, angular_filter_order=p)` damps basis
+function $n$ at the rate $\gamma\,(n/(N_\mu-1))^p$ (default off, $p=16$), which
+affects only the highest $\ell$.
+
+### Backends
+
+`TeukolskyRHS(..., backend=...)` selects how the right-hand side is computed;
+all three give the same result to round-off (`tests/test_numba_backend.py`).
+
+- `"numpy"` (default) — the reference implementation.
+- `"numba"` — the whole right-hand side in one compiled loop
+  (`pyteukolsky/_numba_rhs.py`), single core. Needs `numba`.
+- `"cuda"` — `numba.cuda` kernels on an NVIDIA GPU
+  (`pyteukolsky/_cuda_rhs.py`). `Evolution.advance(n_steps, dt)` copies the
+  state to the GPU once, takes `n_steps` steps there and copies it back;
+  `evolve()` does the same between recordings and snapshots unless `on_step`
+  is given.
+
+The compiled backends need the default ghost widths (at least 2 for `order=2`,
+3 for `order=4`). On a 4489 × 16 grid (`order=4`, spectral angular grid) one RK4
+step took 176 ms with numpy, 15.8 ms with numba and 1.84 ms with CUDA on a
+GTX 1650 Ti.
 
 ## Code structure
 
@@ -256,48 +350,74 @@ pyteukolsky/
   grid.py            # Grid: coordinates, FD operators, ghost fills
   equation.py        # TeukolskyRHS: precomputed coefficients + rhs()
   evolve.py          # Evolution: state, RK4 stepping, run loop, detectors, I/O
-  initialdata.py     # swsh(), gaussian_pulse()
-  diagnostics.py     # project_swsh(), fit_qnm_frequency()
+  initialdata.py     # swsh(), gaussian_pulse(), Jacobi polynomials
+  diagnostics.py     # project_swsh(), fit_qnm_frequency(), psi4_kinnersley()
+  _numba_rhs.py      # backend="numba" kernels
+  _cuda_rhs.py       # backend="cuda" kernels
 scripts/
   check_equations.py # symbolic verification — source of truth for coefficients
   run_example.py     # end-to-end demo: ringdown of a Gaussian pulse
+  single_mode.py     # single-eigenmode (l=m=2) Schwarzschild ringdown and fit
+  plot_waveforms.py  # plot r psi_4 (or strain) from a saved waveform .npz
+  stability_excision_test.py  # long runs: centered vs one-sided horizon stencils
 tests/
-  test_grid.py       # 10 tests: FD operators, 2nd-order convergence
-  test_equation.py   # 16 tests: coefficient arrays, rhs() linearity
-  test_evolve.py     # 30 tests: RK4 driver, CFL, detectors, I/O
-  test_validation.py # 12 tests: SWSH, Schwarzschild QNM, self-convergence
-  test_kerr.py       #  5 tests: Kerr QNM vs tables, spin trend, pole parity
+  test_grid.py           # 26 tests: FD operators, convergence, ghost fills
+  test_equation.py       # 27 tests: coefficient arrays, rhs(), excision
+  test_evolve.py         # 51 tests: RK4 driver, CFL, detectors, I/O, provenance
+  test_validation.py     # 19 tests: SWSH, Schwarzschild QNM, self-convergence
+  test_kerr.py           #  5 tests: Kerr QNM vs tables, spin trend, pole parity
+  test_spectral_grid.py  # 23 tests: spectral grid, log-uniform map, detectors
+  test_numba_backend.py  # 92 tests: numba/CUDA backends vs numpy
 ```
 
 ### `Grid` (`grid.py`)
 
 Owns the discretization; knows nothing about the physics.
 
-- `__init__(rmin, rmax, Nmu, Nr, ghost=2, M=1.0)` — builds the radial cell array
-  `r` from the log map and the staggered `mu` array (both with ghosts); stores
-  `dx`, `drdx`, `d2rdx2`, `dr_cell`, `dmu`, and 2D meshes `R`, `MU`.
+- `__init__(rmin, rmax, Nmu, Nr, ghost=None, M=1.0, order=2, rmap="log",
+  r_transition=None, angular="fd", m=None, spin=-2)` — builds the radial array
+  `r` from the chosen map and the angular nodes `mu` (both with any ghosts);
+  stores `dx`, `drdx`, `d2rdx2`, `dr_cell`, `dmu` (`None` on the spectral grid),
+  `mu_weights`, `ghost`, `ghost_mu`, `interior`, and 2D meshes `R`, `MU`.
+  `ghost=None` means 2 for `order=2` and 3 for `order=4`; `angular="spectral"`
+  needs `m` and also stores `ell`, the $\ell$ of each basis function.
+- `x_of_r(r)`, `r_of_x(x)` — the radial map and its inverse.
+- `mu_interior` — the interior angular nodes, shape `(Nmu,)`.
+- `to_modes(f)`, `from_modes(c)`, `modal_operator(diag)` — spectral grid only:
+  node values to $\ell$ coefficients and back, and the matrix that multiplies
+  basis function $n$ by `diag[n]`.
 - `dr(f)`, `drr(f)` — first/second radial derivatives (chain-ruled through the
-  $r(x)$ map).
+  $r(x)$ map); `dr_onesided(f, i)`, `drr_onesided(f, i)` — the outward-only
+  forms at column `i`.
 - `angular(f)` — the Legendre operator $\partial_\mu[(1-\mu^2)\partial_\mu f]$ in
-  flux form.
+  flux form (finite-difference grid only).
 - `fill_ghosts_r(f, outer="sommerfeld", dt=None)` — extrapolate inner, radiate
   outer.
-- `fill_ghosts_mu(f, parity)` — pole reflection with sign `parity`.
-- `ko_dissipation_r(f, epsilon)`, `ko_dissipation_mu(f, epsilon)` — KO 4th
-  differences.
+- `fill_ghosts_mu(f, parity)` — pole reflection with sign `parity` (does
+  nothing on the spectral grid).
+- `ko_dissipation_r(f, epsilon)`, `ko_dissipation_mu(f, epsilon)` — KO
+  dissipation (4th difference, or the 6th difference radially at `order=4`).
 
 ### `TeukolskyRHS` (`equation.py`)
 
 Encapsulates the PDE for fixed $(M,a,m)$ — the heart of the solver.
 
-- `__init__(grid, M, a, m, dissipation=0.0)` — precomputes the coefficient
-  arrays `Sigma = R**2 + a**2*MU**2`, `Delta`, `A`, `invA = 1/A`,
-  `Cv = 4*R + 4i*a*MU + 6M`, the $\psi_r$ coefficient `Cr = 2iam+6r-6M`,
-  `B = 4Mr`, and `V = (2*MU - m)**2/(1 - MU**2) - 2`; sets the pole parity
-  `self.parity = (-1)**m`. All coefficients are polynomial/rational in $\mu$.
+- `__init__(grid, M, a, m, dissipation=0.0, one_sided_horizon=False,
+  angular_filter=0.0, angular_filter_order=16, backend="numpy")` — precomputes
+  the coefficient arrays `Sigma = R**2 + a**2*MU**2`, `Delta`, `A`,
+  `invA = 1/A`, `Cv = 4*R + 4i*a*MU + 6M`, the $\psi_r$ coefficient
+  `Cr = 2iam+6r-6M`, `B = 4Mr`, and `V = (2*MU - m)**2/(1 - MU**2) - 2`; sets
+  the pole parity `self.parity = (-1)**m` and the first exterior column
+  `i_exc`. All coefficients are polynomial/rational in $\mu$. On the spectral
+  grid (which must have been built with the same `m`) it also builds the
+  angular matrix `ang_matrix` with eigenvalues `ang_eig`, and the filter
+  matrix if `angular_filter > 0`. `backend` is `"numpy"`, `"numba"` or
+  `"cuda"` ([Backends](#backends)).
 - `rhs(psi, v) -> (dpsi_dt, dv_dt)` — fills ghosts, forms spatial derivatives,
-  assembles `dv_dt = invA*(L + B*dr(v) + Cv*v)` and `dpsi_dt = v`, and adds KO
-  dissipation if enabled.
+  assembles `dv_dt = invA*(L + B*dr(v) + Cv*v)` and `dpsi_dt = v`, applies the
+  Sommerfeld condition at the outer column, and adds dissipation and the
+  angular filter if enabled. The compiled backends leave the output's ghost
+  cells zero.
 
 ### `Evolution` (`evolve.py`)
 
@@ -306,23 +426,42 @@ The user-facing driver.
 - `__init__(rhs)` — holds the `TeukolskyRHS`, grid, and state `(psi, v, t)`.
 - `set_initial_data(psi0, psi1, dt_init)` — seed `psi = psi1`,
   `v = (psi1 - psi0)/dt_init` (pass the same array twice for $v=0$).
-- `add_detector(r_extract)` — register an extraction radius (stores interpolation
-  weights).
+- `set_state(psi, v, t=0.0)` — seed `psi` and `v` directly (arrays or callables
+  `f(R, MU)`).
+- `add_detector(r_extract, npoints=2)` — register an extraction radius.
+  `npoints=2` interpolates linearly in $r$; an even `npoints > 2` uses Lagrange
+  interpolation in $x$ over that many points (use 6 or more with `order=4`).
 - `cfl_dt(cfl=0.5)` — the CFL-limited time step.
 - `step(dt)` — one RK4 update.
-- `evolve(t_final, cfl=0.5, dt=None, record_every=1, snapshot_every=None)` — main
-  loop: records detector time series and, optionally, full-grid snapshots.
-- Results: `times`, `waveforms` (dict `{r_extract: array (Nt, Nmu)}`), optional
-  `snapshots`.
-- `save_waveforms(path)` / `save_snapshots(path)` — separate `.npz` files
-  (waveforms small/long-lived; snapshots large/checkpoint-style).
+- `advance(n_steps, dt)` — `n_steps` RK4 steps without recording anything; on
+  CUDA the state stays on the GPU in between.
+- `evolve(t_final, cfl=0.5, dt=None, record_every=1, snapshot_every=None,
+  on_step=None, snapshot_writer=None)` — main loop: records detector time
+  series and, optionally, full-grid snapshots (in memory, or streamed to disk
+  by a `SnapshotWriter`).
+- Results: `times`, `waveforms` (dict `{r_extract: array (Nt, Nmu)}`),
+  `waveforms_v` (the same for $v$), optional `snapshots`.
+- `provenance(**extra)` — the run parameters (grid, physics, backend, `cfl`,
+  `dt`, `t_final`, git commit) as a dict, to store with the outputs.
+- `save_waveforms(path, provenance=None)` / `save_snapshots(path, provenance=None)`
+  — separate `.npz` files (waveforms small/long-lived; snapshots
+  large/checkpoint-style). On the spectral grid the waveform file also holds
+  `mu_weights`.
+
+`SnapshotWriter(path, grid, n_snap, ...)` streams snapshots to a disk-backed
+`.npy` file plus a metadata `.npz` (with `mu_weights` on the spectral grid);
+`SnapshotWriter.count_snapshots(...)` gives the `n_snap` an `evolve()` call
+will need.
 
 ### Initial data (`initialdata.py`)
 
 - `swsh(spin, ell, m, mu)` — spin-weighted spherical harmonic
-  $_sY_{\ell m}(\mu)$ at $\varphi=0$, implemented analytically for $s=-2$,
-  $\ell=2$ via Wigner $d$-matrix elements,
-  $_{-2}Y_{2m}(\theta)=\sqrt{5/4\pi}\,d^2_{2,m}(\theta)$. Returns a real array.
+  $_sY_{\ell m}(\mu)$ at $\varphi=0$ for $s=-2$ and any $\ell\ge2$, from the
+  Wigner $d$-function,
+  $_{s}Y_{\ell m}(\theta)=\sqrt{(2\ell+1)/4\pi}\,d^\ell_{-s,m}(\theta)$, written
+  through a Jacobi polynomial evaluated by its recurrence (accurate to
+  round-off at high $\ell$). Normalised so $2\pi\int_{-1}^{1}Y^2\,d\mu=1$.
+  Returns a real array.
 - `gaussian_pulse(grid, r0, sigma_r, ell=2, m=2, spin=-2, sigma_mu=None, amplitude=1.0)`
   — $\psi=A\exp(-((r-r_0)/\sigma_r)^2)\,{_{-2}Y_{\ell m}}(\mu)$. Optional
   `sigma_mu` adds $\exp(-(\mu/\sigma_\mu)^2)$ to suppress the field near the poles
@@ -330,10 +469,16 @@ The user-facing driver.
 
 ### Diagnostics (`diagnostics.py`)
 
-- `project_swsh(psi_mu, mu, swsh_profile)` — project a detector's $\mu$-profile
-  onto a SWSH by midpoint-rule quadrature,
-  $\psi_{\ell m}(t)=\int_{-1}^{1}\psi_m(t,\mu)\,\overline{Y(\mu)}\,d\mu$. Handles
-  shape `(Nmu,)` or `(Nt, Nmu)`.
+- `project_swsh(psi_mu, mu, swsh_profile, weights=None)` — project a detector's
+  $\mu$-profile onto a SWSH,
+  $\psi_{\ell m}(t)=\int_{-1}^{1}\psi_m(t,\mu)\,\overline{Y(\mu)}\,d\mu$. Pass
+  `weights=grid.mu_weights` (required on the spectral grid, where it makes the
+  projection exact); without it, it uses the midpoint rule and raises if `mu`
+  is not uniformly spaced. Handles shape `(Nmu,)` or `(Nt, Nmu)`. The integral
+  is over $\mu$ only, so for $\psi=f\,{_{-2}Y_{\ell m}}$ it returns $f/2\pi$.
+- `psi4_kinnersley(psi_m, r, mu, M, a, m, phi=0.0)` — convert the evolved
+  field to $\psi_4$ in the Kinnersley tetrad, $\Delta^2\psi_m e^{im\varphi}/\zeta^4$,
+  which falls off as $1/r$ (CHECK 4).
 - `fit_qnm_frequency(times, psi_t, t_start, t_end)` — extract $(\omega_R,
   \omega_I)$ from a waveform slice. For **real** signals (Schwarzschild) it fits
   a damped cosine via `scipy.optimize.curve_fit`; for **complex** signals
@@ -342,19 +487,24 @@ The user-facing driver.
 
 ## Validation
 
-The solver is tested at every layer (73 tests total; run with `pytest`):
+The solver is tested at every layer (243 tests total; run with `pytest`):
 
 | Layer | File | What it checks |
 |---|---|---|
-| Grid & operators | `test_grid.py` | FD operators reach 2nd-order convergence against analytic functions |
+| Grid & operators | `test_grid.py` | FD operators reach 2nd- (and 4th-) order convergence against analytic functions |
 | RHS | `test_equation.py` | coefficient arrays match `check_equations.py`; `rhs()` linearity |
 | Evolution | `test_evolve.py` | RK4 driver, CFL, detectors, snapshot/waveform I/O |
 | Schwarzschild | `test_validation.py` | SWSH normalization, $a=0$ QNM, $N_r$ self-convergence |
 | Kerr | `test_kerr.py` | $a\neq0$ QNM vs. tables, prograde-spin trend, pole parity |
+| Spectral grid, log-uniform map | `test_spectral_grid.py` | exact $\ell$ projections and angular eigenvalues, map derivatives, Lagrange detectors, $a=0$ QNM |
+| Backends | `test_numba_backend.py` | numba and CUDA match numpy to round-off (skipped without numba or a GPU) |
 
 **Schwarzschild $\ell=m=2$.** Extracted $M\omega = 0.3717 - 0.0904\,i$ vs. the
 known $0.3737 - 0.0890\,i$ (<2% error at $N_r=100$, $N_\mu=16$); the $N_r$
-self-convergence ratio exceeds 3 (2nd order).
+self-convergence ratio exceeds 3 (2nd order). With `order=4`, the spectral
+angular grid ($N_\mu=8$) and the log-uniform map ($N_r=500$,
+$r_t=20\,M$), the test suite requires the frequency within 0.5% (real part)
+and 1% (imaginary part).
 
 **Kerr $\ell=m=2$.** No new solver code is needed — `TeukolskyRHS` already
 carries the full $a$-dependence, so the 2D $(r,\mu)$ evolution captures the

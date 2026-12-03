@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyteukolsky"
-version = "0.1.0"
+version = "0.2.0"
 description = "Finite-difference time-domain solver for the Teukolsky equation in Kerr–Schild coordinates"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+numba = ["numba>=0.59"]   # backend="numba" and backend="cuda" (the latter also needs an NVIDIA GPU)
 plot = ["matplotlib>=3.6"]
 sympy = ["sympy>=1.18"]
 dev = ["pytest>=7"]

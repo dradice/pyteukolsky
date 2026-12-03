@@ -19,10 +19,11 @@ file is the orientation map.
 ## Commands
 
 Plain `python`/`python3` are **not** on PATH. Always use the user's interpreter,
-which has numpy/scipy/sympy/matplotlib/pytest:
+which has numpy/scipy/sympy/matplotlib/pytest/numba (no CUDA GPU on this
+machine, so the 46 CUDA tests are skipped):
 
 ```bash
-~/local/miniforge/bin/python scripts/check_equations.py   # symbolic verification — expect two "IDENTICAL" reports
+~/local/miniforge/bin/python scripts/check_equations.py   # symbolic verification — CHECK 1-2 "IDENTICAL", CHECK 3-6 "OK"
 ~/local/miniforge/bin/python scripts/run_example.py       # end-to-end demo (writes gitignored *.gif/*.npz/*.png)
 ~/local/miniforge/bin/python -m pytest                    # full suite
 ~/local/miniforge/bin/python -m pytest tests/test_kerr.py::test_name   # one test
@@ -30,8 +31,8 @@ which has numpy/scipy/sympy/matplotlib/pytest:
 
 `scripts/check_equations.py` is the **source of truth for every equation**. When
 you change any coefficient or operator in the solver, update the corresponding
-`def` there and re-run it; both checks must report `IDENTICAL -> difference
-simplifies to 0`.
+`def` there and re-run it; CHECK 1 and 2 must report `IDENTICAL -> difference
+simplifies to 0`, and CHECK 3-6 must report `OK`.
 
 ## Architecture
 
@@ -113,7 +114,10 @@ Plus two leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`) and
   (`_cuda_rhs.py`, numba.cuda) runs on an NVIDIA GPU. Both match numpy to
   round-off (`tests/test_numba_backend.py`). For many steps between outputs
   use `Evolution.advance(n_steps, dt)`: on CUDA it copies the state to the
-  GPU once and back once, while `step()` copies every step. The compiled
+  GPU once and back once, while `step()` copies every step. `evolve()` does
+  this itself between recordings/snapshots unless `on_step` is given. Only
+  `advance()` and `evolve()` record `dt`/`t_final` for `provenance()`;
+  `step()` and the private `_advance_on_gpu()` record nothing. The compiled
   backends need ghost width >= 2 (order 2) or 3 (order 4) and raise
   otherwise. Timing on the 4489 x 16 grid (order 4, spectral): numpy 176 ms,
   numba 15.8 ms, CUDA (GTX 1650 Ti) 1.84 ms per RK4 step.
@@ -124,8 +128,9 @@ Plus two leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`) and
   `mu_j + dmu/2`) and the potential is rational: `V = (2mu - m)^2/(1-mu^2) - 2`.
   No trig anywhere. Verified by CHECK 3.
 
-- **Ghost cells (width 2 each side).** Radial inner/outer use 2nd-order
-  extrapolation (`fill_ghosts_r`); angular uses pole reflection with sign
+- **Ghost cells (width 2 each side for `order=2`, 3 for `order=4`; no angular
+  ghosts on the spectral grid).** Radial inner/outer use polynomial
+  extrapolation (`fill_ghosts_r`); the FD angular grid uses pole reflection with sign
   `parity = (-1)**m` (`fill_ghosts_mu`). The parity sign is physically required —
   forcing the wrong sign shifts the recovered QNM frequency measurably.
 
@@ -158,6 +163,9 @@ Three nested forms, all defined and cross-checked in `check_equations.py`:
 
 CHECK 1: MODE is the exact reduction of PTC. CHECK 2: PTC descends from BIG.
 CHECK 3: the angular sector reduces to the rational-in-`mu` Legendre form.
+CHECK 4: `psi_4` from `psi_m` (`psi4_kinnersley`) peels as `1/r`. CHECK 5: the
+angular operator has eigenvalue `-(l-2)(l+3)` on `_{-2}Y_lm` (spectral grid).
+CHECK 6: the log-uniform map's `drdx`, `d2rdx2` and the `drr` chain rule.
 
 ## Working with QNM runs (gotcha)
 
