@@ -155,7 +155,10 @@ python scripts/check_equations.py
 # End-to-end demo: ringdown of a Gaussian pulse, with figures and animations
 python scripts/run_example.py
 
-# Test suite (243 tests; the 92 in test_numba_backend.py need numba, and 46
+# Random Chebyshev x harmonic initial data: evolve, save the waveform of each l
+python scripts/random_initial_data.py
+
+# Test suite (255 tests; the 92 in test_numba_backend.py need numba, and 46
 # of those also need a CUDA GPU; tests without them are skipped)
 pytest
 ```
@@ -164,6 +167,53 @@ pytest
 grid and writes a static figure, 1D and 2D GIF animations, and a waveform
 `.npz`. It plots $r\,\mathrm{Re}[\psi_m]$ (not $\psi_m$) to remove the $1/r$
 fall-off. All of its outputs (`*.gif`, `*.npz`, `*_static.png`) are gitignored.
+
+`scripts/random_initial_data.py` draws random initial data with
+`random_mode_data` (Chebyshev polynomials in $r$ under a smooth window, times
+${}_{-2}Y_{\ell m}$ for each $\ell$), evolves them on Schwarzschild with the
+log-uniform map and the spectral angular grid, and writes `<stem>.npz` with the
+$\ell$-coefficient of $\psi$ at each extraction radius (`mode_l<l>_r<radius>`)
+and the coefficients of the data, so that a run can be repeated exactly:
+
+```bash
+# l = 2, 3, 4 from seed 1; a few seconds with numba
+python scripts/random_initial_data.py
+
+# time-symmetric l = 2 data (v = 0), another seed
+python scripts/random_initial_data.py --ells 2 --v_amplitude 0 --seed 11 --stem l2_symmetric
+
+# rougher data closer to the hole, l = 4 twice as strong
+python scripts/random_initial_data.py --r_inner 2.5 --r_outer 12 --n_radial 16 \
+    --decay 8 --ell_amplitudes 1 1 2 --stem rough
+
+# repeat a saved run exactly, on a finer grid and on the GPU
+python scripts/random_initial_data.py --coefficients random_data.npz \
+    --far_spacing 0.25 --backend cuda --stem random_data_fine
+```
+
+The same in Python:
+
+```python
+from pyteukolsky import Grid, TeukolskyRHS, Evolution, mode_data, random_mode_data
+
+grid = Grid(1.997, 300.0, Nmu=3, Nr=796, order=4, rmap="loguniform",
+            r_transition=20.0, angular="spectral", m=2)          # holds l = 2, 3, 4
+
+# random coefficients; `coefficients` is all that is needed to rebuild the data
+psi, v, coefficients = random_mode_data(grid, ells=(2, 3, 4), m=2, n_radial=12,
+                                        r_inner=3.0, r_outer=20.0, seed=1)
+
+# or coefficients of your choice: one row per l, one column per Chebyshev term
+psi, v = mode_data(grid, ells=(2,), m=2,
+                   psi_coefficients=[[1.0, 0.0, -0.5]],
+                   v_coefficients=[[0.0, 0.0, 0.0]],              # time-symmetric
+                   r_inner=3.0, r_outer=20.0)
+
+evo = Evolution(TeukolskyRHS(grid, 1.0, 0.0, 2, dissipation=0.1, one_sided_horizon=True))
+evo.set_state(psi, v)
+evo.add_detector(30.0, npoints=6)
+evo.evolve(150.0, cfl=0.4)
+```
 
 ## Numerical method
 
@@ -358,6 +408,7 @@ scripts/
   check_equations.py # symbolic verification — source of truth for coefficients
   run_example.py     # end-to-end demo: ringdown of a Gaussian pulse
   single_mode.py     # single-eigenmode (l=m=2) Schwarzschild ringdown and fit
+  random_initial_data.py  # random Chebyshev x harmonic data: evolve and save each l
   plot_waveforms.py  # plot r psi_4 (or strain) from a saved waveform .npz
   stability_excision_test.py  # long runs: centered vs one-sided horizon stencils
 tests/

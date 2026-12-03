@@ -139,3 +139,25 @@ def test_random_mode_data_checks_ell_amplitudes_and_scales_v():
                                      v_amplitude=3.0, seed=5)
     assert np.array_equal(tripled["psi"], unit["psi"])
     assert np.allclose(tripled["v"], 3.0 * unit["v"])
+
+
+def test_random_initial_data_script_runs_and_repeats_from_its_output(tmp_path):
+    """scripts/random_initial_data.py: a run saves the l-coefficients and the
+    coefficients of its data, and --coefficients repeats the run exactly."""
+    import importlib.util
+    import os
+    script = os.path.join(os.path.dirname(__file__), "..", "scripts", "random_initial_data.py")
+    spec = importlib.util.spec_from_file_location("random_initial_data", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    settings = ["--rmax", "60", "--far_spacing", "1.0", "--t_final", "4", "--r_extract", "20",
+                "--backend", "numpy"]
+    first = module.main(["--ells", "2", "3", "--v_amplitude", "0", "--seed", "4",
+                         "--stem", str(tmp_path / "first")] + settings)
+    repeat = module.main(["--coefficients", first, "--stem", str(tmp_path / "repeat")] + settings)
+    a, b = np.load(first), np.load(repeat)
+    assert list(a["ells"]) == [2, 3] and a["psi_coefficients"].shape == (2, 12)
+    assert np.all(a["v_coefficients"] == 0.0)
+    for key in ("times", "mode_l2_r20", "mode_l3_r20", "psi_coefficients", "v_coefficients"):
+        assert np.array_equal(a[key], b[key]), key
+    assert a["mode_l2_r20"].shape == a["times"].shape and np.all(np.isfinite(a["mode_l2_r20"]))
