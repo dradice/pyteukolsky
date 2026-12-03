@@ -72,8 +72,12 @@ def waveform_key(radii_keys, r):
 # Reduction: (Nt, Nmu) → (Nt,) complex via SWSH projection
 # ---------------------------------------------------------------------------
 
-def project_mode(psi_tmu, mu, spin, ell, m):
+def project_mode(psi_tmu, mu, spin, ell, m, weights=None):
     """Project a (Nt, Nmu) waveform onto ₋₂Y_{ℓm}(μ), returning (Nt,) complex.
+
+    weights: the archive's ``mu_weights`` (saved for the spectral angular
+    grid, where the nodes are not uniform); None uses the midpoint rule of
+    the uniform finite-difference grid, as for archives without that key.
 
     Falls back to the equatorial slice (μ closest to 0) if the analytic SWSH
     is not available for the requested (spin, ℓ).
@@ -85,7 +89,7 @@ def project_mode(psi_tmu, mu, spin, ell, m):
         print(f"SWSH projection unavailable ({exc}); using equatorial slice "
               f"μ={mu[i_eq]:+.3f}.")
         return psi_tmu[:, i_eq]
-    return project_swsh(psi_tmu, mu, profile)
+    return project_swsh(psi_tmu, mu, profile, weights)
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +280,8 @@ def main():
     M   = float(npz["M"])
     a   = float(npz["a"])
     psi_tmu = np.asarray(npz[key])                    # (Nt, Nmu) complex
+    mu_weights = (np.asarray(npz["mu_weights"], dtype=float)
+                  if "mu_weights" in npz.files else None)   # spectral grid only
 
     if psi_tmu.shape[0] != t.size:
         sys.exit(f"Waveform/time length mismatch: {psi_tmu.shape[0]} vs {t.size}.")
@@ -285,8 +291,10 @@ def main():
     # a ≠ 0 the factor ζ = r − i a μ is μ-dependent and does not commute with the
     # SWSH projection (for a = 0 it is a constant, so the order is irrelevant).
     psi4_tmu = psi4_kinnersley(psi_tmu, r_ext, mu, M, a, m)          # (Nt, Nmu)
-    psi4  = project_mode(psi4_tmu, mu, spin=-2, ell=args.ell, m=m)   # (Nt,)
-    psi_m = project_mode(psi_tmu,  mu, spin=-2, ell=args.ell, m=m)   # raw field
+    psi4  = project_mode(psi4_tmu, mu, spin=-2, ell=args.ell, m=m,
+                         weights=mu_weights)                          # (Nt,)
+    psi_m = project_mode(psi_tmu,  mu, spin=-2, ell=args.ell, m=m,
+                         weights=mu_weights)                          # raw field
 
     if args.quantity == "psi4":
         z, label = psi4, r"r\,\psi_4"

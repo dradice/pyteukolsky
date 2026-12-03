@@ -208,8 +208,8 @@ def test_add_detector_registers():
 def test_add_detector_weights_sum_to_one():
     evo, g, _ = make_evo()
     evo.add_detector(15.0)
-    _, _, _, w0, w1 = evo._detectors[0]
-    assert np.isclose(w0 + w1, 1.0)
+    _, _, weights = evo._detectors[0]
+    assert np.isclose(weights.sum(), 1.0)
 
 
 def test_add_detector_bracket():
@@ -217,9 +217,9 @@ def test_add_detector_bracket():
     evo, g, _ = make_evo()
     r_ext = 15.0
     evo.add_detector(r_ext)
-    _, abs_i0, abs_i1, w0, w1 = evo._detectors[0]
-    r0 = g.r[abs_i0]
-    r1 = g.r[abs_i1]
+    _, (lower_index, upper_index), _ = evo._detectors[0]
+    r0 = g.r[lower_index]
+    r1 = g.r[upper_index]
     assert r0 <= r_ext <= r1
 
 

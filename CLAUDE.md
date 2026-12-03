@@ -68,7 +68,57 @@ Plus two leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`) and
   horizon, coarse far away. `dr_cell = r*dx` is the physical cell width used by
   CFL.
 
-- **Angular variable is `mu = cos(theta)`, staggered.** Cells at
+- **Log-uniform radial map (opt-in, `Grid(rmap="loguniform", r_transition=r_t)`).**
+  `x = ln(r/M) + r/r_t`: log spacing (`~r*dx`) for `r << r_t`, uniform spacing
+  `r_t*dx` beyond, so outgoing waves keep a fixed number of points per
+  wavelength out to large extraction radii. `r(x)` is inverted by Newton
+  (`_r_of_x_loguniform`); `drdx = r r_t/(r+r_t)`,
+  `d2rdx2 = drdx r_t^2/(r+r_t)^2`. All radial stencils already take general
+  `drdx`/`d2rdx2`, so nothing else changes. Use `Grid.x_of_r`/`r_of_x`.
+
+- **Spectral angular grid (opt-in, `Grid(angular="spectral", m=m)`).** Nodes
+  are Gauss-Jacobi points for the weight `(1-mu)^|m-2| (1+mu)^|m+2|`, the
+  pole behaviour of `_{-2}Y_lm`; the basis is `_{-2}Y_lm`,
+  `l = max(|m|,2) ..`, built from Jacobi polynomials. `TeukolskyRHS` applies
+  the whole angular part (`angular - V`) as one matrix with eigenvalue
+  `-(l-2)(l+3)`. `Grid.mu_weights` integrates products of basis functions
+  exactly: pass it to `project_swsh(..., weights=)` and the l-projections
+  are exact (no Gram-matrix correction). There are no angular ghost rows:
+  `ghost_mu = 0`, so slice mu with `ghost_mu` or use `Grid.mu_interior`,
+  never `ghost`. KO dissipation in mu is off; `angular_filter=` gives an
+  optional high-l modal damping instead. At `a = 0` the l modes do not
+  couple and the angular discretization is exact; for `a != 0` choose
+  `Nmu` a few beyond the highest l that matters.
+
+- **Detectors.** `add_detector(r)` interpolates linearly in r (2nd order,
+  errors ~1e-3 at 0.5M spacing). `add_detector(r, npoints=6)` uses Lagrange
+  weights in x; use it with `order=4`. Every detector is stored as
+  `(r_extract, radial_indices, weights)`.
+
+- **Projection normalisation.** `swsh` is normalised over the sphere,
+  `2 pi * int Y^2 dmu = 1`, and `project_swsh` integrates over mu only, so for
+  `psi = f(r) * swsh(-2, l, m, mu)` it returns `f / (2 pi)`. Multiply by `2 pi`
+  to get the l-coefficient `f` itself (the same holds for
+  `sum(mu_weights * Y * psi)` on the spectral grid).
+
+- **`swsh`** evaluates `_{-2}Y_lm` through the Jacobi polynomial
+  (`jacobi_polynomial`, three-term recurrence), the same function that builds
+  the spectral basis. It reproduces the earlier Wigner-d sum to round-off
+  (signs included) and stays accurate at high l, where that sum lost digits
+  and overflowed. Relation to waveformtools:
+  `swsh(-2, l, m, mu) = (-1)^m Re Yslm_vec(-2, l, m, arccos(mu), 0)`.
+
+- **Backends (`TeukolskyRHS(..., backend=)`).** `"numpy"` is the reference.
+  `"numba"` is a fused single-core kernel (`_numba_rhs.py`); `"cuda"`
+  (`_cuda_rhs.py`, numba.cuda) runs on an NVIDIA GPU. Both match numpy to
+  round-off (`tests/test_numba_backend.py`). For many steps between outputs
+  use `Evolution.advance(n_steps, dt)`: on CUDA it copies the state to the
+  GPU once and back once, while `step()` copies every step. The compiled
+  backends need ghost width >= 2 (order 2) or 3 (order 4) and raise
+  otherwise. Timing on the 4489 x 16 grid (order 4, spectral): numpy 176 ms,
+  numba 15.8 ms, CUDA (GTX 1650 Ti) 1.84 ms per RK4 step.
+
+- **Angular variable is `mu = cos(theta)`, staggered** (default `angular="fd"`). Cells at
   `mu_j = -1 + (j-1/2)*dmu` so no point lands exactly on a pole. The angular
   operator is the Legendre operator `d/dmu[(1-mu^2) d/dmu]` (flux form, faces at
   `mu_j + dmu/2`) and the potential is rational: `V = (2mu - m)^2/(1-mu^2) - 2`.

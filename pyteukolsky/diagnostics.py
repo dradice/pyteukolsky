@@ -55,23 +55,37 @@ def psi4_kinnersley(psi_m, r, mu, M, a, m, phi=0.0):
     return psi_m * np.exp(1j * m * phi) * Delta**2 / zeta**4
 
 
-def project_swsh(psi_mu, mu, swsh_profile):
-    """Project psi_mu onto a SWSH profile using midpoint-rule quadrature.
+def project_swsh(psi_mu, mu, swsh_profile, weights=None):
+    """Project psi_mu onto a SWSH profile.
+
+    weights=None: midpoint rule on the uniform staggered grid (dmu from mu).
+    Otherwise sum_j psi_j conj(Y_j) weights_j; pass grid.mu_weights. On the
+    spectral angular grid that quadrature integrates products of
+    represented basis functions exactly.
 
     Parameters
     ----------
     psi_mu       : ndarray shape (..., Nmu), complex
-        Field values on the uniform staggered interior mu grid.
+        Field values at the interior angular nodes.
     mu           : ndarray shape (Nmu,), real
-        Interior mu grid points (uniform, staggered).
+        Interior angular nodes.
     swsh_profile : ndarray shape (Nmu,), real
         Pre-evaluated SWSH values at mu grid points.
+    weights      : ndarray shape (Nmu,), real, optional
+        Quadrature weights (grid.mu_weights). When omitted, mu must be
+        uniformly spaced.
 
     Returns
     -------
     ndarray shape (...), complex — the projected amplitude(s).
     """
+    if weights is not None:
+        return np.sum(psi_mu * np.conj(swsh_profile) * weights, axis=-1)
+    mu = np.asarray(mu)
     dmu = mu[1] - mu[0]
+    if not np.allclose(np.diff(mu), dmu):
+        raise ValueError("mu is not uniformly spaced (spectral angular grid?): "
+                         "pass weights=grid.mu_weights")
     return np.sum(psi_mu * np.conj(swsh_profile), axis=-1) * dmu
 
 

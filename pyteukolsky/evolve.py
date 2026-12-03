@@ -68,8 +68,9 @@ class SnapshotWriter:
 
     Two files are produced by close():
       <path>_psi.npy   -- disk-backed array, shape (n_snap, n_mu, n_r)
-      <path>_meta.npz  -- times_snap, r_grid, mu_grid, n_snap, and any
-                           provenance passed to close()
+      <path>_meta.npz  -- times_snap, r_grid, mu_grid, n_snap, mu_weights
+                           (spectral angular grid only; pass to project_swsh),
+                           and any provenance passed to close()
     plus, if save_v=True, a third with the same shape/dtype as _psi.npy:
       <path>_v.npy     -- v = d_t psi at the same times (the solver's own
                            second state variable, not a finite difference)
@@ -87,7 +88,7 @@ class SnapshotWriter:
                  r_save_max=None, dtype=np.complex64, save_v=False):
         g = self.grid = grid
         if interior_only:
-            mu0, mu1 = g.ghost, g.ghost + g.Nmu
+            mu0, mu1 = g.ghost_mu, g.ghost_mu + g.Nmu
             r0, r1 = g.ghost, g.ghost + g.Nr
         else:
             mu0, mu1 = 0, g.shape[0]
@@ -155,6 +156,8 @@ class SnapshotWriter:
             n_snap=np.array(self._i),
             psi_path=os.path.basename(self._psi_path),
         )
+        if g.angular_mode == "spectral":      # no angular ghost rows there
+            meta["mu_weights"] = g.mu_weights
         if self._v_path is not None:
             meta["v_path"] = os.path.basename(self._v_path)
         if provenance:
@@ -177,7 +180,7 @@ class Evolution:
         self.psi = np.zeros(self.grid.shape, dtype=complex)
         self.v   = np.zeros(self.grid.shape, dtype=complex)
         self.t   = 0.0
-        self._detectors = []   # list of (r_ext, abs_i0, abs_i1, w0, w1)
+        self._detectors = []   # list of (r_ext, radial_indices, weights)
         self.times     = np.array([], dtype=float)
         self.waveforms = {}    # {r_ext: ndarray shape (Nt, Nmu)} after evolve()
         self.waveforms_v = {}  # same, for v = d_t psi at the detectors
@@ -240,29 +243,64 @@ class Evolution:
     # Detectors
     # ------------------------------------------------------------------
 
-    def add_detector(self, r_extract):
+    def add_detector(self, r_extract, npoints=2):
         """Register an extraction radius for waveform recording.
 
-        Linear interpolation in r between the two nearest interior grid
-        points.  The recorded quantity is psi(t, r_extract, mu_j) for
-        all interior angular cells j.
+        npoints=2 (default): linear interpolation in r between the two
+        nearest interior grid points.  npoints > 2 (even): Lagrange
+        interpolation in the uniform coordinate x over the npoints nearest
+        interior points, accurate to O(dx^npoints); use 6 or more with
+        order=4 so the interpolation does not limit the waveform.  The
+        recorded quantity is psi(t, r_extract, mu_j) for all interior
+        angular points j.
 
         Parameters
         ----------
         r_extract : float
             Physical extraction radius (must be inside the grid).
+        npoints : int
+            Interpolation stencil width.
         """
         g = self.grid
-        r_int = g.r[g.ghost:g.ghost + g.Nr]  # interior r, shape (Nr,)
-        idx = int(np.searchsorted(r_int, r_extract))
-        idx = int(np.clip(idx, 1, g.Nr - 1))
-        i0, i1 = idx - 1, idx
-        r0, r1 = r_int[i0], r_int[i1]
-        w1 = float((r_extract - r0) / (r1 - r0))
-        w0 = 1.0 - w1
-        self._detectors.append((r_extract, g.ghost + i0, g.ghost + i1, w0, w1))
+        if npoints == 2:
+            radial_indices, weights = self._linear_stencil(r_extract)
+        else:
+            if npoints < 2 or npoints % 2 or npoints > g.Nr:
+                raise ValueError(f"npoints must be even, 2..Nr; got {npoints}")
+            radial_indices, weights = self._lagrange_stencil(r_extract, npoints)
+        self._detectors.append((r_extract, radial_indices, weights))
         self.waveforms[r_extract] = np.empty((0, g.Nmu), dtype=complex)
         self.waveforms_v[r_extract] = np.empty((0, g.Nmu), dtype=complex)
+
+    def _linear_stencil(self, r_extract):
+        """Padded column indices and weights for linear interpolation in r
+        between the two interior points around r_extract."""
+        g = self.grid
+        r_interior = g.r[g.ghost:g.ghost + g.Nr]
+        upper = int(np.clip(np.searchsorted(r_interior, r_extract), 1, g.Nr - 1))
+        lower = upper - 1
+        upper_weight = float((r_extract - r_interior[lower])
+                             / (r_interior[upper] - r_interior[lower]))
+        radial_indices = g.ghost + np.array([lower, upper])
+        return radial_indices, np.array([1.0 - upper_weight, upper_weight])
+
+    def _lagrange_stencil(self, r_extract, npoints):
+        """Padded column indices and Lagrange weights in x over the npoints
+        interior points nearest r_extract."""
+        g = self.grid
+        x_interior = g._x[g.ghost:g.ghost + g.Nr]
+        extraction_x = float(g.x_of_r(r_extract))
+        stencil_start = int(np.searchsorted(x_interior, extraction_x)) - npoints // 2
+        stencil_start = int(np.clip(stencil_start, 0, g.Nr - npoints))
+        stencil_nodes = x_interior[stencil_start:stencil_start + npoints]
+        weights = np.ones(npoints)
+        for j in range(npoints):
+            for k in range(npoints):
+                if k != j:
+                    weights[j] *= ((extraction_x - stencil_nodes[k])
+                                   / (stencil_nodes[j] - stencil_nodes[k]))
+        radial_indices = g.ghost + stencil_start + np.arange(npoints)
+        return radial_indices, weights
 
     # ------------------------------------------------------------------
     # CFL time step
@@ -297,11 +335,30 @@ class Evolution:
             dt_r  = np.where(c_r2  > 0,
                              dr_local[np.newaxis, :] / np.sqrt(c_r2),
                              np.inf)
-            dt_mu = np.where(c_mu2 > 0,
-                             g.dmu / np.sqrt(c_mu2),
-                             np.inf)
+            if g.angular_mode == "fd":
+                dt_mu = np.where(c_mu2 > 0,
+                                 g.dmu / np.sqrt(c_mu2),
+                                 np.inf)
 
-        return cfl * float(np.minimum(dt_r, dt_mu).min())
+        dt_filter = np.inf
+        if g.angular_mode == "spectral":
+            # The angular operator has eigenvalues ang_eig (<= 0), so the
+            # fastest angular oscillation has omega^2 = max|ang_eig| / A.
+            # RK4 is stable for |omega dt| < 2.8. We take dt = 2/omega as the
+            # step for cfl = 1, a margin below that limit, as for dt_r.
+            max_angular_eigenvalue = float(np.max(np.abs(eq.ang_eig)))
+            if max_angular_eigenvalue > 0:
+                dt_mu = 2.0 * np.sqrt(A_int / max_angular_eigenvalue)
+            else:
+                dt_mu = np.full_like(A_int, np.inf)
+            # The angular filter damps each harmonic at a fixed rate, at
+            # most max_filter_rate. RK4 is stable for damping with
+            # rate * dt < 2.8; again dt = 2/rate is the step for cfl = 1.
+            # (With one node the single harmonic is not damped, so there is
+            # no limit.)
+            if eq.max_filter_rate > 0:
+                dt_filter = 2.0 / eq.max_filter_rate
+        return cfl * min(float(np.minimum(dt_r, dt_mu).min()), dt_filter)
 
     # ------------------------------------------------------------------
     # Time stepping
@@ -309,6 +366,12 @@ class Evolution:
 
     def step(self, dt):
         """Advance state (psi, v) by one RK4 step of size dt."""
+        if getattr(self.rhs_obj, "backend", "numpy") == "cuda":
+            self._advance_on_gpu(1, dt)
+            return
+        if getattr(self.rhs_obj, "backend", "numpy") == "numba":
+            self._step_numba(dt)
+            return
         rhs = self.rhs_obj.rhs
 
         k1p, k1v = rhs(self.psi, self.v)
@@ -319,6 +382,64 @@ class Evolution:
         self.psi += (dt / 6.0) * (k1p + 2*k2p + 2*k3p + k4p)
         self.v   += (dt / 6.0) * (k1v + 2*k2v + 2*k3v + k4v)
         self.t   += dt
+
+    def advance(self, n_steps, dt):
+        """n_steps RK4 steps of size dt. With backend="cuda" the state is
+        copied to the GPU once, stepped there, and copied back once, so use
+        this (not repeated step()) between outputs."""
+        if n_steps < 0:
+            raise ValueError(f"n_steps must be >= 0, got {n_steps}")
+        if getattr(self.rhs_obj, "backend", "numpy") == "cuda":
+            self._advance_on_gpu(n_steps, dt)
+        else:
+            for _ in range(n_steps):
+                self.step(dt)
+        self._last_dt = dt                     # for provenance(), as in evolve()
+        self._last_t_final = self.t
+
+    def _advance_on_gpu(self, n_steps, dt):
+        """n_steps RK4 steps on the GPU, copying the state there and back once.
+        Records nothing for provenance(): step() uses it for single steps,
+        including the shorter last step of evolve()."""
+        from numba import cuda
+        cuda_rhs = self.rhs_obj._cuda
+        device_psi = cuda.to_device(np.ascontiguousarray(self.psi, dtype=complex))
+        device_v = cuda.to_device(np.ascontiguousarray(self.v, dtype=complex))
+        cuda_rhs.rk4_steps(device_psi, device_v, n_steps, dt)
+        self.psi = device_psi.copy_to_host()
+        self.v = device_v.copy_to_host()
+        self.t += n_steps * dt
+
+    def _step_numba(self, dt):
+        """One RK4 step with the numba right-hand side. The arrays for
+        the stages are allocated on the first call and reused."""
+        eq = self.rhs_obj
+        kernels = eq._nb
+        shape = self.psi.shape
+        if getattr(self, "_stage_slopes", None) is None or self._stage_state[0].shape != shape:
+            def new_pair():
+                return (np.zeros(shape, dtype=complex), np.zeros(shape, dtype=complex))
+            self._stage_slopes = [new_pair() for _ in range(4)]   # (k_psi, k_v) per stage
+            self._stage_state = new_pair()                        # stage input
+            self.psi = np.ascontiguousarray(self.psi, dtype=complex)
+            self.v = np.ascontiguousarray(self.v, dtype=complex)
+        stage_psi, stage_v = self._stage_state
+        (k1_psi, k1_v), (k2_psi, k2_v), (k3_psi, k3_v), (k4_psi, k4_v) = self._stage_slopes
+
+        def prepare_stage(slope_psi, slope_v, step_size):
+            kernels.axpy_into(stage_psi, self.psi, slope_psi, step_size)
+            kernels.axpy_into(stage_v, self.v, slope_v, step_size)
+
+        eq.rhs_into(self.psi, self.v, k1_psi, k1_v)
+        prepare_stage(k1_psi, k1_v, 0.5 * dt)
+        eq.rhs_into(stage_psi, stage_v, k2_psi, k2_v)
+        prepare_stage(k2_psi, k2_v, 0.5 * dt)
+        eq.rhs_into(stage_psi, stage_v, k3_psi, k3_v)
+        prepare_stage(k3_psi, k3_v, dt)
+        eq.rhs_into(stage_psi, stage_v, k4_psi, k4_v)
+        kernels.rk4_combine(self.psi, k1_psi, k2_psi, k3_psi, k4_psi, dt)
+        kernels.rk4_combine(self.v, k1_v, k2_v, k3_v, k4_v, dt)
+        self.t += dt
 
     # ------------------------------------------------------------------
     # Main evolution loop
@@ -343,6 +464,10 @@ class Evolution:
         on_step : callable or None
             If given, called with no arguments after every completed RK4
             step.  Intended for progress reporting (e.g. a tqdm update).
+            With backend="cuda" and no on_step, the steps between two
+            recordings (or snapshots) are taken on the GPU in one block;
+            with on_step they are taken one at a time, which copies
+            the state to and from the GPU at every step.
         snapshot_writer : SnapshotWriter or None
             If given (and snapshot_every is not None), each snapshot is
             streamed straight to disk via writer.write(t, psi) instead of
@@ -366,26 +491,39 @@ class Evolution:
         self._last_record_every = record_every
 
         g = self.grid
-        mu_sl = slice(g.ghost, g.ghost + g.Nmu)
+        mu_sl = slice(g.ghost_mu, g.ghost_mu + g.Nmu)
 
         t_list = []
         w_lists = {r: [] for r, *_ in self._detectors}
         wv_lists = {r: [] for r, *_ in self._detectors}
 
+        # On CUDA, step on the device in blocks that end at the next recording
+        # or snapshot step, so the state is copied to and from the GPU once per
+        # block rather than once per step. on_step needs the state after every
+        # step, so a run with on_step takes single steps.
+        step_in_blocks = (getattr(self.rhs_obj, "backend", "numpy") == "cuda"
+                          and on_step is None)
+
         step_count = 0
         while self.t < t_final - 1e-12 * dt:
-            dt_this = min(dt, t_final - self.t)
-            self.step(dt_this)
-            step_count += 1
+            n_steps = 1
+            if step_in_blocks:
+                full_steps_left = int((t_final - self.t) / dt + 1e-9)
+                n_steps = min(full_steps_left, record_every - step_count % record_every)
+                if snapshot_every is not None:
+                    n_steps = min(n_steps, snapshot_every - step_count % snapshot_every)
+                n_steps = max(n_steps, 1)
+            if n_steps > 1:
+                self._advance_on_gpu(n_steps, dt)
+            else:
+                self.step(min(dt, t_final - self.t))
+            step_count += n_steps
 
             if step_count % record_every == 0:
                 t_list.append(self.t)
-                for r_ext, ai0, ai1, w0, w1 in self._detectors:
-                    psi_mu = (w0 * self.psi[mu_sl, ai0]
-                            + w1 * self.psi[mu_sl, ai1])
-                    w_lists[r_ext].append(psi_mu.copy())
-                    wv_lists[r_ext].append(w0 * self.v[mu_sl, ai0]
-                                         + w1 * self.v[mu_sl, ai1])
+                for r_ext, radial_indices, weights in self._detectors:
+                    w_lists[r_ext].append(self.psi[mu_sl][:, radial_indices] @ weights)
+                    wv_lists[r_ext].append(self.v[mu_sl][:, radial_indices] @ weights)
 
             if snapshot_every is not None and step_count % snapshot_every == 0:
                 if snapshot_writer is not None:
@@ -415,8 +553,10 @@ class Evolution:
         m, Nr, Nmu, rmin, rmax, order, ghost, dissipation,
         one_sided_horizon, cfl, dt, t_final, record_every, and the git
         commit hash. cfl/dt/t_final/record_every are picked up
-        automatically from the most recent evolve() call (and omitted if
-        evolve() hasn't run yet). Any keyword arguments passed here (e.g.
+        automatically from the most recent evolve() call; advance() also
+        sets dt and t_final (the time reached), but leaves cfl and
+        record_every from any earlier evolve(). Fields not yet set are
+        omitted. Any keyword arguments passed here (e.g.
         basis descriptors) are merged in and take precedence over the
         auto-populated fields.
         """
@@ -425,7 +565,13 @@ class Evolution:
             M=eq.M, a=eq.a, m=eq.m,
             Nr=g.Nr, Nmu=g.Nmu, rmin=g.rmin, rmax=g.rmax,
             order=g.order, ghost=g.ghost,
+            rmap=g.rmap, r_transition=g.r_transition,
+            angular=g.angular_mode,
+            angular_filter=(eq.angular_filter if g.angular_mode == "spectral" else None),
+            angular_filter_order=(eq.angular_filter_order
+                                  if g.angular_mode == "spectral" else None),
             dissipation=eq.dissipation,
+            backend=getattr(eq, "backend", "numpy"),
             one_sided_horizon=eq.one_sided_horizon,
             cfl=getattr(self, '_last_cfl', None),
             dt=getattr(self, '_last_dt', None),
@@ -461,13 +607,15 @@ class Evolution:
         eq = self.rhs_obj
         data = {
             'times':   np.asarray(self.times),
-            'mu_grid': g._mu[g.ghost:g.ghost + g.Nmu],  # interior mu only
+            'mu_grid': g.mu_interior,                   # interior mu only
             'Nmu':     np.array(g.Nmu),
             'M':       np.array(eq.M),
             'a':       np.array(eq.a),
             'm':       np.array(eq.m),
             't_current': np.array(self.t),
         }
+        if g.angular_mode == "spectral":
+            data['mu_weights'] = g.mu_weights
         for r_ext, *_ in self._detectors:
             data[f'waveform_{r_ext:.6f}'] = np.asarray(self.waveforms[r_ext])
         if provenance:
