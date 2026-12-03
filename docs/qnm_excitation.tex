@@ -73,7 +73,7 @@ $w$ becomes
 Let $\Rin$ and $\Rup$ solve the homogeneous equation, with
 \begin{itemize}
 \item $\Rin$ regular at the horizon: $\Rin=\sum_k a_k (r-2)^k$, $a_0=1$. (The other
-  solution behaves as $(r-2)^{-3+4i\omega}$.)
+  solution behaves as $(r-2)^{-2+4i\omega}$.)
 \item $\Rup$ outgoing: $\Rup = e^{i\omega h}\,\Phi(2/r)/r$ with $h=r+4\ln(r/2)$ and
   $\Phi(0)=1$, so that $r\,e^{-i\omega h}\Rup\to1$ as $r\to\infty$.
 \end{itemize}
@@ -110,8 +110,9 @@ $(r-2)^{2-4i\omega}$, so it is integrable only for $\operatorname{Im}\omega_n>-3
 (for $\ell=2$, $n\le3$); for higher overtones the data must vanish near the horizon.
 
 \paragraph{Time origin and slicing.} $C_n$ refers to the slice $t=0$ of ingoing
-Kerr--Schild time. A different slicing $t\to t+f(r)$ multiplies the mode functions by
-$e^{-i\omega f}$, and with them $C_n$; only the product of the coefficient and the mode
+Kerr--Schild time. A different slicing $t'=t+f(r)$ multiplies the mode functions by
+$e^{+i\omega f}$, since $e^{-i\omega t}=e^{-i\omega t'}e^{+i\omega f}$, and changes $C_n$
+by the corresponding factor; only the product of the coefficient and the mode
 function at a fixed point is free of these conventions~\cite{Besson:2024adi}.
 
 \section{Relation to other formulations}
@@ -155,20 +156,45 @@ QNM frequency the outgoing part of $\Rin$ grows outward, so this direction is st
 \paragraph{$\Rup$.} $\Phi$ is expanded as an asymptotic series in $\sigma=2/r$; the series
 is evaluated, stopped at its smallest term, at a far point
 $r_{\mathrm{far}} = r + L\,e^{i\alpha}$ on a ray in the complex $r$ plane with
-$\alpha=\pi/2-\arg\omega$ and $L=150$, and the equation is integrated inward along the ray.
+$\alpha=\pi/2-\arg\omega$, and the equation is integrated inward along the ray. The
+length is $L=150$, increased to $60/|\omega|$ for small $|\omega|$ (the series is in
+powers of $1/\omega r$) and reduced to $600/|\omega|$ for large $|\omega|$ (so that
+$e^{i\omega h}\sim e^{-|\omega|L}$ at the far point does not underflow).
 On this ray $e^{i\omega r}$ decreases outward, so the inward integration follows the
 growing solution; this is stable even though $\Rup$ grows outward along the real axis
 when $\operatorname{Im}\omega<0$.
 
-\paragraph{$(pW)'(\omega_n)$.} $pW$ is analytic in $\omega$, so its derivative at a simple
-zero is $1/\operatorname{Res}_{\omega_n}(1/pW)$, computed by the trapezoidal rule with 16
-points on a circle of radius $10^{-3}$ around $\omega_n$ (exponentially accurate for an
-analytic integrand).
+\paragraph{Matching radius.} Analytically $pW$ does not depend on the radius where it is
+evaluated. Numerically it does for damped frequencies: both $\Rin$ and $\Rup$ are then
+dominated by the part growing outward as $e^{|\operatorname{Im}\omega|r}$, so the Wronskian
+is a difference of nearly equal terms and loses about
+$e^{2|\operatorname{Im}\omega|r_{\rm match}}$ in accuracy. The code uses
+$r_{\rm match}=2.3$, inside the radius of the horizon series: for $\ell=2$ the coefficients
+then agree with those at $r_{\rm match}=2.1$ and $3$ to $10^{-9}$ up to $n=6$, whereas
+$r_{\rm match}=8$ gives a wrong $C_n$ from $n=4$ on.
+
+\paragraph{$(pW)'(\omega_n)$ and the zero.} $pW$ is analytic in $\omega$, so near a simple
+zero $z_0$, $1/pW$ has a simple pole with residue $1/(pW)'(z_0)$. With the trapezoidal rule
+on a circle of radius $\rho=10^{-3}$ around the given frequency (16 points), the moments
+$m_j=\langle z^j/pW\rangle$ give $m_1=1/(pW)'(z_0)$ and $m_2/m_1=z_0-\omega_n$. The same
+samples therefore give the derivative and locate the zero. They also show whether a zero
+is inside the circle at all: with one, $|m_1|$ is comparable to $\rho\,\langle|1/pW|\rangle$,
+and without one it is at round-off level. $I$ is evaluated at
+$z_0$. A frequency known to three or four digits thus gives the same $C_n$ as the exact
+one, and a frequency that is not within $\rho$ of a zero is rejected; before this check, a
+frequency rounded to two decimals gave $C_n\approx0$ without any error.
 
 \paragraph{$I(\omega_n)$.} The trapezoidal rule on a grid over the support, with $\psi_0'$
 from the analytic derivative of the Chebyshev profile
-(\texttt{window\_chebyshev\_profile}). The QNM frequencies themselves are inputs; the
-tests take them from the \texttt{qnm} package~\cite{Stein:2019mop}.
+(\texttt{window\_chebyshev\_profile}). The grid must be uniform for the full accuracy of
+the rule, lie outside $r=2$, and cover the support to its outer edge; the code checks the
+last two.
+
+\paragraph{Frequencies.} \texttt{qnm\_frequency} holds the Schwarzschild frequencies for
+$\ell=2$--$8$, $n=0$--$5$, taken from the \texttt{qnm} package~\cite{Stein:2019mop}, which
+is also used for modes outside the table when it is installed. \texttt{find\_qnm\_frequency}
+finds a zero of $pW$ by the secant method; started $1\%$ away it reproduces the table to
+$10^{-11}$ for $n\le2$.
 
 \section{Checks}
 
@@ -179,10 +205,16 @@ horizon recurrence, and that $pW$ does not depend on $r$.
 \paragraph{Unit tests} (\texttt{tests/test\_excitation.py}): the horizon series solves the
 equation to round-off; $\Rin$ does not depend on where the series is joined to the
 integration, $\Rup$ not on the length of the ray, and $pW$ not on the matching radius
-(relative differences below $10^{-8}$); $pW$ vanishes at the QNM frequencies of
-$\ell=2,3,4$; the contour derivative agrees with a centred difference.
+for a weakly damped frequency (relative differences below $10^{-8}$); $pW$ vanishes at
+the QNM frequencies of $\ell=2,3,4$ for $n=0,1$ and at overtones up to $n=5$; the contour
+derivative agrees with a centred difference; $r\,e^{-i\omega h}\Rup=1+e_1(2/r)+O(r^{-2})$
+at $r=500$ and $1000$, which fixes the normalisation of the waveform at infinity, and
+$\Rup(-\bar\omega)=\overline{\Rup(\omega)}$; rounded frequencies give the same $C_n$ and
+frequencies far from a zero are rejected; the coefficients are linear in the data and the
+mirror coefficients follow for complex data.
 
-\paragraph{Against evolutions.} Chebyshev data supported in $3\le r\le12$ are evolved with
+\paragraph{Against evolutions.} Chebyshev data supported in $3\le r\le12$ (with
+$v_0\ne0$ in the test suite) are evolved with
 \texttt{pyteukolsky} (log-uniform radial map, spectral angular grid, order 4) and the
 $\ell$-coefficient is recorded at $r=30$. A least-squares fit with the frequencies of
 $n=0,1,2$ and their mirror modes held fixed gives the $n=0$ coefficient, which is

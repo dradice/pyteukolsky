@@ -4,7 +4,8 @@ import pytest
 
 from pyteukolsky import Grid, TeukolskyRHS, Evolution, mode_data, swsh, window_chebyshev_profile
 from pyteukolsky.excitation import (horizon_series, regular_solution, outgoing_solution,
-                                    scaled_wronskian, wronskian_derivative,
+                                    outgoing_series, overlap, scaled_wronskian,
+                                    wronskian_derivative, wronskian_zero_and_derivative,
                                     excitation_coefficient, mode_data_excitation,
                                     ringdown_signal, qnm_frequency, find_qnm_frequency,
                                     SCHWARZSCHILD_QNM_FREQUENCIES)
@@ -95,7 +96,9 @@ def test_fundamental_amplitude_matches_evolution_at_finite_radius(ell):
     n_radial = int(round((probe.x_of_r(400.0) - probe.x_of_r(1.997)) / (0.25 / 20.0)))
     grid = Grid(1.997, 400.0, Nmu=6, Nr=n_radial, order=4, rmap="loguniform",
                 r_transition=20.0, angular="spectral", m=m)
-    psi, v = mode_data(grid, [ell], m, coefficients[None, :], np.zeros((1, 8)), r_inner, r_outer)
+    v_coefficients = 0.3 * coefficients[::-1]        # v0 != 0, so its term in the source is tested
+    psi, v = mode_data(grid, [ell], m, coefficients[None, :], v_coefficients[None, :],
+                       r_inner, r_outer)
     try:
         import numba  # noqa: F401
         backend = "numba"
@@ -111,8 +114,9 @@ def test_fundamental_amplitude_matches_evolution_at_finite_radius(ell):
 
     r_grid = np.linspace(r_inner, r_outer, 8001)
     profile, slope = window_chebyshev_profile(coefficients, r_grid, r_inner, r_outer)
+    initial_v, _ = window_chebyshev_profile(v_coefficients, r_grid, r_inner, r_outer)
     frequencies = QNM_FREQUENCIES[ell]
-    predicted = (excitation_coefficient(frequencies[0], ell, r_grid, profile, slope, 0 * r_grid)
+    predicted = (excitation_coefficient(frequencies[0], ell, r_grid, profile, slope, initial_v)
                  * outgoing_solution(frequencies[0], ell, r_detector)[0])
 
     window = evo.times >= 90.0
@@ -238,3 +242,97 @@ def test_qnm_excitation_script_agrees_with_the_evolved_run(tmp_path):
     assert output["coefficients"].shape == (1, 3)
     assert abs(output["fitted_l2_r30"] / output["predicted_l2_r30"] - 1) < 2e-3
     assert output["signal_l2_r30"].shape == output["times"].shape
+
+
+# ----------------------------------------------------------------------
+# Robustness (from a review of the module)
+# ----------------------------------------------------------------------
+def chebyshev_test_data(n_points=4001, r_inner=3.0, r_outer=12.0):
+    coefficients = np.random.default_rng(1).standard_normal(8) * np.exp(-np.arange(8) / 3)
+    r_grid = np.linspace(r_inner, r_outer, n_points)
+    psi0, slope = window_chebyshev_profile(coefficients, r_grid, r_inner, r_outer)
+    v0, _ = window_chebyshev_profile(0.3 * coefficients[::-1], r_grid, r_inner, r_outer)
+    return r_grid, psi0, slope, v0
+
+
+@pytest.mark.parametrize("decimals", [4, 3])
+def test_rounded_frequency_gives_the_same_coefficient(decimals):
+    """The zero of p W near the given frequency is located, so a frequency
+    known to a few digits gives the coefficient of the exact one."""
+    data = chebyshev_test_data()
+    exact = excitation_coefficient(qnm_frequency(2, 0), 2, *data)
+    rounded_frequency = complex(round(qnm_frequency(2, 0).real, decimals),
+                                round(qnm_frequency(2, 0).imag, decimals))
+    assert abs(excitation_coefficient(rounded_frequency, 2, *data) / exact - 1) < 1e-8
+    zero, _ = wronskian_zero_and_derivative(rounded_frequency, 2)
+    assert abs(zero - qnm_frequency(2, 0)) < 1e-10
+
+
+def test_frequency_far_from_a_zero_is_rejected():
+    data = chebyshev_test_data()
+    with pytest.raises(ValueError, match="no zero of p W"):
+        excitation_coefficient(0.37 - 0.09j, 2, *data)          # two decimals
+    with pytest.raises(ValueError, match="no zero of p W"):
+        wronskian_derivative(0.5 - 0.15j, 2)                     # not a QNM frequency
+
+
+@pytest.mark.parametrize("ell,n", [(2, 3), (2, 5), (3, 4), (4, 5)])
+def test_wronskian_vanishes_at_higher_overtones(ell, n):
+    """With the default matching radius the overtones up to n = 5 are zeros."""
+    omega_n = qnm_frequency(ell, n)
+    assert abs(scaled_wronskian(omega_n, ell)) < 1e-6 * abs(scaled_wronskian(omega_n + 0.02, ell))
+
+
+@pytest.mark.parametrize("omega", [0.5 - 0.05j, QNM_FREQUENCIES[2][2], -0.6 - 0.1j])
+def test_outgoing_solution_normalisation_and_mirror_symmetry(omega):
+    """r exp(-i omega h) R_up = 1 + e_1 (2/r) + O(1/r^2) with h = r + 4 ln(r/2), which
+    fixes the normalisation behind "r psi contains C_n exp(-i omega_n u)"; and
+    R_up(-conj omega) = conj R_up(omega)."""
+    ell = 2
+    e = outgoing_series(omega, ell)
+    for radius in (500.0, 1000.0):
+        value, _ = outgoing_solution(omega, ell, radius)
+        scaled = radius * np.exp(-1j * omega * (radius + 4 * np.log(radius / 2))) * value
+        assert abs(scaled - (1 + e[1] * 2 / radius)) < 20 * abs(e[2]) * (2 / radius)**2
+    value, slope = outgoing_solution(omega, ell, 6.0)
+    mirror_value, mirror_slope = outgoing_solution(-np.conj(omega), ell, 6.0)
+    assert abs(mirror_value - np.conj(value)) < 1e-10 * abs(value)
+    assert abs(mirror_slope - np.conj(slope)) < 1e-10 * abs(slope)
+
+
+def test_outgoing_solution_rejects_or_handles_extreme_frequencies():
+    for omega in (0.0, -0.5j):
+        with pytest.raises(ValueError, match="not available"):
+            outgoing_solution(omega, 2, 6.0)
+    value, slope = outgoing_solution(5.0 - 0.1j, 2, 6.0)          # used not to return
+    assert np.isfinite(value) and np.isfinite(slope)
+    with pytest.raises(OverflowError):
+        outgoing_solution(QNM_FREQUENCIES[2][2], 2, 2000.0)       # R_up ~ exp(970)
+
+
+def test_horizon_series_rejects_degenerate_frequency():
+    with pytest.raises(ValueError, match="horizon series does not exist"):
+        horizon_series(-0.75j, 2)
+
+
+def test_overlap_checks_the_grid_and_the_data():
+    r_grid, psi0, slope, v0 = chebyshev_test_data()
+    omega = qnm_frequency(2, 0)
+    reference = overlap(omega, 2, r_grid, psi0, slope, v0)
+    # points at or inside the horizon
+    wide = np.linspace(2.0, 20.0, 1801)
+    with pytest.raises(ValueError, match="outside the horizon"):
+        overlap(omega, 2, wide, 0 * wide, 0 * wide, 0 * wide)
+    # a grid that stops inside the support
+    half = r_grid <= 7.5
+    with pytest.raises(ValueError, match="cover the support"):
+        overlap(omega, 2, r_grid[half], psi0[half], slope[half], v0[half])
+    # descending grid, wrong lengths, l < 2
+    with pytest.raises(ValueError, match="ascending"):
+        overlap(omega, 2, r_grid[::-1], psi0[::-1], slope[::-1], v0[::-1])
+    with pytest.raises(ValueError, match="shape of r_grid"):
+        overlap(omega, 2, r_grid, psi0[:1], slope, v0)
+    with pytest.raises(ValueError, match="l >= 2"):
+        overlap(omega, 1, r_grid, psi0, slope, v0)
+    # without the derivative it is taken by finite differences
+    assert abs(overlap(omega, 2, r_grid, psi0, None, v0) / reference - 1) < 1e-5

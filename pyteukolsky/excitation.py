@@ -46,8 +46,14 @@ angle = pi/2 - arg(omega), exp(i omega r) decreases outward along the ray, so
 the inward integration follows the growing solution and is stable also for
 Im omega < 0.
 
-(p W)'(omega_n) is computed as 1 / residue of 1/(p W) at omega_n, by the
-trapezoidal rule on a small circle around omega_n.
+p W is evaluated at r = 2.3, inside the radius of the horizon series: for
+damped frequencies both solutions grow outward, and the Wronskian loses
+accuracy as exp(2 |Im omega| r) (see scaled_wronskian).
+
+(p W)'(omega_n) is computed as 1 / residue of 1/(p W), by the trapezoidal
+rule on a small circle around omega_n. The same samples locate the zero of
+p W, so the frequency passed in only has to be within 1e-3 of it, and a
+frequency that is not near a zero is rejected (wronskian_zero_and_derivative).
 
 The integral I converges at the horizon only for Im omega_n > -3/4 (the
 integrand behaves as (r - 2)^(2 + 4 Im omega)); for higher overtones the data
@@ -62,7 +68,8 @@ from scipy.integrate import solve_ivp
 from .initialdata import window_chebyshev_profile
 
 HORIZON_SERIES_RADIUS = 2.6     # sum the horizon series up to here, integrate beyond
-OUTGOING_RAY_LENGTH = 150.0     # length of the complex ray used for R_up
+OUTGOING_RAY_LENGTH = 150.0     # shortest complex ray used for R_up (see outgoing_solution)
+MATCHING_RADIUS = 2.3           # where the Wronskian is evaluated (see scaled_wronskian)
 
 # Schwarzschild s = -2 QNM frequencies omega_n (M = 1, time dependence
 # exp(-i omega t)) for l = 2..8, n = 0..5, from the qnm package, version 0.4.4
@@ -114,6 +121,9 @@ def _integrate_on_line(omega, ell, r_start, r_stop, value, slope):
 
     solution = solve_ivp(rhs, (0.0, 1.0), [complex(value), complex(slope)],
                          method="DOP853", rtol=1e-12, atol=0.0)
+    if not solution.success:
+        raise RuntimeError(f"integration of the radial equation from {r_start} to {r_stop} "
+                           f"failed for omega={omega}, l={ell}: {solution.message}")
     return solution.y[0, -1], solution.y[1, -1]
 
 
@@ -128,6 +138,12 @@ def horizon_series(omega, ell, n_terms=200):
     """
     lam = (ell - 2) * (ell + 3)
     P0, P1 = 6 - 8j * omega, 6 - 4j * omega
+    # the recurrence divides by 2k + P0, which vanishes at omega = -i (k + 3) / 4
+    degenerate_index = -P0 / 2
+    if abs(degenerate_index.imag) < 1e-12 and abs(degenerate_index.real - round(degenerate_index.real)) < 1e-12 \
+            and 0 <= round(degenerate_index.real) < n_terms - 1:
+        raise ValueError(f"the horizon series does not exist at omega={omega}: "
+                         f"omega = -i (k + 3) / 4 with integer k >= 0")
     Q0 = 8 * omega**2 - 14j * omega - lam
     Q1 = 6 * omega**2 - 4j * omega
     Q2 = omega**2
@@ -153,6 +169,9 @@ def _sum_horizon_series(a, r):
 def regular_solution(omega, ell, r_grid, r_series=HORIZON_SERIES_RADIUS):
     """R_in and dR_in/dr on r_grid (real, ascending, all > 2)."""
     r_grid = np.asarray(r_grid, dtype=float)
+    if r_grid.ndim != 1 or np.any(r_grid <= 2.0) or np.any(np.diff(r_grid) <= 0):
+        raise ValueError("r_grid must be one-dimensional, strictly ascending and outside "
+                         "the horizon (all r > 2)")
     a = horizon_series(omega, ell)
     values = np.zeros(len(r_grid), dtype=complex)
     slopes = np.zeros(len(r_grid), dtype=complex)
@@ -169,6 +188,9 @@ def regular_solution(omega, ell, r_grid, r_series=HORIZON_SERIES_RADIUS):
 
         solution = solve_ivp(rhs, (r_series, far[-1]), [start_value, start_slope], t_eval=far,
                              method="DOP853", rtol=1e-12, atol=0.0)
+        if not solution.success:
+            raise RuntimeError(f"integration of R_in to r={far[-1]} failed for omega={omega}, "
+                               f"l={ell}: {solution.message}")
         values[~near], slopes[~near] = solution.y[0], solution.y[1]
     return values, slopes
 
@@ -212,11 +234,34 @@ def _sum_outgoing_series(omega, ell, r):
     return value, slope
 
 
-def outgoing_solution(omega, ell, r, ray_length=OUTGOING_RAY_LENGTH):
-    """R_up and dR_up/dr at the real radius r (> 2)."""
+def outgoing_solution(omega, ell, r, ray_length=None):
+    """R_up and dR_up/dr at the real radius r (> 2).
+
+    ray_length: length L of the complex ray on which the asymptotic series is
+    evaluated. Default: 150, lengthened to 60/|omega| for small |omega| (the
+    series is in powers of 1/(omega r)) and shortened to 600/|omega| for
+    large |omega| (exp(i omega h) at the far point is about exp(-|omega| L)
+    and must not underflow).
+
+    Not available for omega = 0 or on the negative imaginary axis, where the
+    ray would run along the real axis through r = 2 and r = 0. For strongly
+    damped frequencies R_up grows as exp(|Im omega| r) and overflows at large r.
+    """
+    omega = complex(omega)
+    if omega == 0 or (abs(omega.real) < 1e-12 * abs(omega) and omega.imag < 0):
+        raise ValueError(f"R_up is not available at omega={omega} (zero, or on the negative "
+                         f"imaginary axis)")
+    if not r > 2.0:
+        raise ValueError(f"need r > 2, got {r}")
+    if ray_length is None:
+        ray_length = min(max(OUTGOING_RAY_LENGTH, 60.0 / abs(omega)), 600.0 / abs(omega))
     angle = np.pi / 2 - np.angle(omega)
     r_far = r + ray_length * np.exp(1j * angle)
-    value, slope = _sum_outgoing_series(omega, ell, r_far)
+    with np.errstate(over="ignore", invalid="ignore"):
+        value, slope = _sum_outgoing_series(omega, ell, r_far)
+    if not (np.isfinite(value) and np.isfinite(slope)):
+        raise OverflowError(f"R_up overflows at r={r} for omega={omega}: it grows as "
+                            f"exp(|Im omega| r); use a smaller radius")
     return _integrate_on_line(omega, ell, r_far, complex(r), value, slope)
 
 
@@ -230,9 +275,17 @@ def weight(omega, r):
     return delta**2 * np.exp(-4j * omega * np.log(r - 2))
 
 
-def scaled_wronskian(omega, ell, r_match=4.0):
-    """p W = p (R_in R_up' - R_in' R_up), evaluated at r_match (it does not
-    depend on r_match)."""
+def scaled_wronskian(omega, ell, r_match=MATCHING_RADIUS):
+    """p W = p (R_in R_up' - R_in' R_up), evaluated at r_match.
+
+    Analytically p W does not depend on r_match. Numerically it does for
+    damped frequencies: both solutions are then dominated by the part that
+    grows outward as exp(|Im omega| r), so W is a difference of nearly equal
+    terms and loses about exp(2 |Im omega| r_match) in accuracy. The default
+    r_match = 2.3 is inside the radius of the horizon series and keeps
+    overtones up to n = 6 accurate to 1e-9; r_match of 8 or more gives wrong
+    results from n = 4 on.
+    """
     inner_value, inner_slope = regular_solution(omega, ell, [r_match])
     outer_value, outer_slope = outgoing_solution(omega, ell, r_match)
     delta = r_match**2 - 2 * r_match
@@ -241,37 +294,96 @@ def scaled_wronskian(omega, ell, r_match=4.0):
 
 
 @lru_cache(maxsize=None)
-def wronskian_derivative(omega_n, ell, r_match=4.0, radius=1e-3, n_points=16):
-    """d(p W)/d omega at a QNM frequency omega_n, as 1 / (residue of 1/(p W)),
-    the residue by the trapezoidal rule on a circle of the given radius."""
+def wronskian_zero_and_derivative(omega_n, ell, r_match=MATCHING_RADIUS, radius=1e-3, n_points=16):
+    """The zero of p W near omega_n and d(p W)/d omega there: (zero, derivative).
+
+    1/(p W) has a simple pole at the zero z0, with residue 1/(p W)'(z0). The
+    trapezoidal rule on a circle of the given radius around omega_n gives the
+    moments  m_j = mean[z^j / p W(omega_n + z)]:  m_1 is the residue and
+    m_2 / m_1 = z0 - omega_n, so the same samples give the derivative and
+    locate the zero. With a pole inside, |m_1| is comparable to the radius
+    times the mean of |1 / p W| on the circle; with none it is at round-off
+    level, which is how a frequency that is not near a zero is recognised.
+    If omega_n is more than a quarter of the radius from the zero the circle
+    is moved onto the zero, since the error of the rule is
+    (distance / radius)^n_points.
+
+    Raises ValueError if no zero of p W lies within `radius` of omega_n, for
+    example for a frequency rounded to two decimals. Use find_qnm_frequency
+    to get close to a zero first.
+    """
+    centre = complex(omega_n)
     circle = radius * np.exp(2j * np.pi * np.arange(n_points) / n_points)
-    values = np.array([scaled_wronskian(omega_n + z, ell, r_match) for z in circle])
-    return 1.0 / np.mean(circle / values)
+    for _ in range(3):
+        inverse = 1.0 / np.array([scaled_wronskian(centre + z, ell, r_match) for z in circle])
+        residue = np.mean(circle * inverse)
+        offset = np.mean(circle**2 * inverse) / residue
+        pole_strength = abs(residue) / (radius * np.mean(np.abs(inverse)))
+        if not (np.isfinite(offset) and pole_strength > 0.05 and abs(offset) < radius):
+            break
+        if abs(offset) <= 0.25 * radius:
+            return centre + offset, 1.0 / residue
+        centre = centre + offset
+    raise ValueError(f"no zero of p W within {radius} of omega={omega_n} for l={ell}: "
+                     f"the frequency is not a QNM frequency to that accuracy "
+                     f"(see find_qnm_frequency)")
+
+
+def wronskian_derivative(omega_n, ell, r_match=MATCHING_RADIUS, radius=1e-3, n_points=16):
+    """d(p W)/d omega at the zero of p W near omega_n (a QNM frequency); see
+    wronskian_zero_and_derivative."""
+    return wronskian_zero_and_derivative(complex(omega_n), ell, r_match, radius, n_points)[1]
 
 
 def overlap(omega, ell, r_grid, psi0, dpsi0_dr, v0):
-    """I = int R_in weight source dr, by the trapezoidal rule on r_grid (real,
-    ascending, > 2, covering the support of the data). psi0, dpsi0_dr and v0
-    are the l-coefficients of the data on r_grid."""
+    """I = int R_in weight source dr, by the trapezoidal rule on r_grid.
+
+    r_grid : real, strictly ascending, all r > 2, and covering the support of
+        the data up to its outer edge (the source must vanish at the last
+        point, otherwise part of the integral is missing). A uniform grid
+        gives the full accuracy of the trapezoidal rule for data that vanish
+        smoothly at both ends.
+    psi0, v0 : the l-coefficients of the data on r_grid.
+    dpsi0_dr : d psi0 / dr on r_grid, or None to use a second-order finite
+        difference of psi0 (an analytic derivative is more accurate).
+    """
     r_grid = np.asarray(r_grid, dtype=float)
+    psi0, v0 = np.asarray(psi0), np.asarray(v0)
+    if dpsi0_dr is None:
+        dpsi0_dr = np.gradient(psi0, r_grid, edge_order=2)
+    dpsi0_dr = np.asarray(dpsi0_dr)
+    if not (psi0.shape == v0.shape == dpsi0_dr.shape == r_grid.shape):
+        raise ValueError(f"psi0, dpsi0_dr and v0 need the shape of r_grid {r_grid.shape}, got "
+                         f"{psi0.shape}, {dpsi0_dr.shape} and {v0.shape}")
+    if ell < 2:
+        raise ValueError(f"need l >= 2 for spin -2, got {ell}")
     A = r_grid**2 + 2 * r_grid
     B = 4 * r_grid
     C_v = 4 * r_grid + 6
     source = A * v0 - 1j * omega * A * psi0 - B * dpsi0_dr - C_v * psi0
+    largest = np.max(np.abs(source))
+    if largest > 0 and abs(source[-1]) > 1e-6 * largest:
+        raise ValueError("the source does not vanish at the last point of r_grid: the grid "
+                         "must cover the support of the data up to its outer edge")
     regular, _ = regular_solution(omega, ell, r_grid)
     integrand = regular * weight(omega, r_grid) * source
     return np.sum(0.5 * (integrand[1:] + integrand[:-1]) * np.diff(r_grid))
 
 
-def excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0, r_match=4.0):
+def excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0, r_match=MATCHING_RADIUS):
     """C_n = i I(omega_n) / (p W)'(omega_n).
+
+    omega_n must be a QNM frequency of this l to within 1e-3; the zero of p W
+    near it is located and both I and (p W)' are evaluated there, so a
+    frequency known to a few digits gives the same C_n. A frequency farther
+    from a zero raises ValueError. See overlap for r_grid and the data.
 
     The l-coefficient of the field at a radius r outside the support of the
     data contains C_n R_up(omega_n, r) exp(-i omega_n t) (and, for real data,
     the complex conjugate); the waveform r psi at large r contains
     C_n exp(-i omega_n u)."""
-    return (1j * overlap(omega_n, ell, r_grid, psi0, dpsi0_dr, v0)
-            / wronskian_derivative(omega_n, ell, r_match))
+    zero, derivative = wronskian_zero_and_derivative(complex(omega_n), ell, r_match)
+    return 1j * overlap(zero, ell, r_grid, psi0, dpsi0_dr, v0) / derivative
 
 
 # ----------------------------------------------------------------------

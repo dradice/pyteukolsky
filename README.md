@@ -161,7 +161,7 @@ python scripts/random_initial_data.py
 # QNM content of that run predicted from its initial data, compared with the waveform
 python scripts/qnm_excitation.py random_data.npz
 
-# Test suite (282 tests; the 92 in test_numba_backend.py need numba, and 46
+# Test suite (298 tests; the 92 in test_numba_backend.py need numba, and 46
 # of those also need a CUDA GPU; tests without them are skipped)
 pytest
 ```
@@ -473,7 +473,7 @@ tests/
   test_spectral_grid.py  # 23 tests: spectral grid, log-uniform map, detectors
   test_numba_backend.py  # 92 tests: numba/CUDA backends vs numpy
   test_initial_data.py   # 20 tests: Chebyshev x harmonic initial data, covariance, script
-  test_excitation.py     # 22 tests: QNM excitation coefficients against evolutions
+  test_excitation.py     # 35 tests: QNM excitation coefficients against evolutions
 ```
 
 ### `Grid` (`grid.py`)
@@ -620,7 +620,9 @@ will need.
 For $a=0$ and one $\ell$, `excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0)`
 returns the complex amplitude $C_n$ with which the QNM of frequency $\omega_n$ appears in the
 evolution of the initial data $(\psi_0, v_0)$ (their $\ell$-coefficients on `r_grid`, which
-must cover the support). It is the residue of the radial Green's function,
+must cover the support and lie outside $r=2$; `dpsi0_dr=None` takes the derivative by
+finite differences). `omega_n` only has to be within $10^{-3}$ of the QNM frequency: the
+zero of $pW$ near it is located and used, and a frequency that is not near a zero raises. It is the residue of the radial Green's function,
 $C_n = i\,I(\omega_n)/(pW)'(\omega_n)$, with $I$ the overlap of the Laplace-transform source
 with the solution regular at the horizon and $pW$ the scaled Wronskian of that solution and
 the outgoing one. At a radius $r$ outside the support the field contains
@@ -644,7 +646,7 @@ For the data of `mode_data` there is a shorter way:
 
 ## Validation
 
-The solver is tested at every layer (282 tests total; run with `pytest`):
+The solver is tested at every layer (298 tests total; run with `pytest`):
 
 | Layer | File | What it checks |
 |---|---|---|
