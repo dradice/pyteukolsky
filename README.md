@@ -155,7 +155,10 @@ python scripts/check_equations.py
 # End-to-end demo: ringdown of a Gaussian pulse, with figures and animations
 python scripts/run_example.py
 
-# Test suite (243 tests; the 92 in test_numba_backend.py need numba, and 46
+# Random Chebyshev x harmonic initial data: evolve, save the waveform of each l
+python scripts/random_initial_data.py
+
+# Test suite (263 tests; the 92 in test_numba_backend.py need numba, and 46
 # of those also need a CUDA GPU; tests without them are skipped)
 pytest
 ```
@@ -164,6 +167,66 @@ pytest
 grid and writes a static figure, 1D and 2D GIF animations, and a waveform
 `.npz`. It plots $r\,\mathrm{Re}[\psi_m]$ (not $\psi_m$) to remove the $1/r$
 fall-off. All of its outputs (`*.gif`, `*.npz`, `*_static.png`) are gitignored.
+
+`scripts/random_initial_data.py` draws random initial data with
+`random_mode_data` (Chebyshev polynomials in $r$ under a smooth window, times
+${}_{-2}Y_{\ell m}$ for each $\ell$), evolves them on Schwarzschild with the
+log-uniform map and the spectral angular grid, and writes `<stem>.npz` with the
+$\ell$-coefficient of $\psi$ at each extraction radius (`mode_l<l>_r<radius>`),
+the coefficients of the data, so that a run can be repeated exactly, and how they
+were drawn (seed, `decay`, amplitudes, covariance file):
+
+```bash
+# l = 2, 3, 4 from seed 1; a few seconds with numba
+python scripts/random_initial_data.py
+
+# time-symmetric l = 2 data (v = 0), another seed
+python scripts/random_initial_data.py --ells 2 --v_amplitude 0 --seed 11 --stem l2_symmetric
+
+# rougher data closer to the hole, l = 4 twice as strong
+python scripts/random_initial_data.py --r_inner 2.5 --r_outer 12 --n_radial 16 \
+    --decay 8 --ell_amplitudes 1 1 2 --stem rough
+
+# coefficients from a multivariate Gaussian with your covariance (saved with np.save)
+python scripts/random_initial_data.py --ells 2 3 --n_radial 8 \
+    --covariance my_covariance.npy --stem correlated
+
+# repeat a saved run exactly, on a finer grid and on the GPU
+python scripts/random_initial_data.py --coefficients random_data.npz \
+    --far_spacing 0.25 --backend cuda --stem random_data_fine
+```
+
+The same in Python:
+
+```python
+from pyteukolsky import Grid, TeukolskyRHS, Evolution, mode_data, random_mode_data
+
+grid = Grid(1.997, 300.0, Nmu=3, Nr=796, order=4, rmap="loguniform",
+            r_transition=20.0, angular="spectral", m=2)          # holds l = 2, 3, 4
+
+# random coefficients; `coefficients` is all that is needed to rebuild the data
+psi, v, coefficients = random_mode_data(grid, ells=(2, 3, 4), m=2, n_radial=12,
+                                        r_inner=3.0, r_outer=20.0, seed=1)
+
+# correlated coefficients: any covariance matrix over the (l, k) coefficients
+import numpy as np
+k = np.arange(12)
+smooth = np.exp(-0.5 * (k[:, None] - k[None, :])**2 / 2.0**2) * np.exp(-(k[:, None] + k[None, :]) / 4.0)
+covariance = np.kron(np.eye(3), smooth)            # the same for each l, no l-l correlation
+psi, v, coefficients = random_mode_data(grid, (2, 3, 4), 2, n_radial=12, r_inner=3.0,
+                                        r_outer=20.0, covariance=covariance, seed=1)
+
+# or coefficients of your choice: one row per l, one column per Chebyshev term
+psi, v = mode_data(grid, ells=(2,), m=2,
+                   psi_coefficients=[[1.0, 0.0, -0.5]],
+                   v_coefficients=[[0.0, 0.0, 0.0]],              # time-symmetric
+                   r_inner=3.0, r_outer=20.0)
+
+evo = Evolution(TeukolskyRHS(grid, 1.0, 0.0, 2, dissipation=0.1, one_sided_horizon=True))
+evo.set_state(psi, v)
+evo.add_detector(30.0, npoints=6)
+evo.evolve(150.0, cfl=0.4)
+```
 
 ## Numerical method
 
@@ -350,7 +413,7 @@ pyteukolsky/
   grid.py            # Grid: coordinates, FD operators, ghost fills
   equation.py        # TeukolskyRHS: precomputed coefficients + rhs()
   evolve.py          # Evolution: state, RK4 stepping, run loop, detectors, I/O
-  initialdata.py     # swsh(), gaussian_pulse(), Jacobi polynomials
+  initialdata.py     # swsh(), gaussian_pulse(), mode_data(), random_mode_data(), Jacobi polynomials
   diagnostics.py     # project_swsh(), fit_qnm_frequency(), psi4_kinnersley()
   _numba_rhs.py      # backend="numba" kernels
   _cuda_rhs.py       # backend="cuda" kernels
@@ -358,6 +421,7 @@ scripts/
   check_equations.py # symbolic verification — source of truth for coefficients
   run_example.py     # end-to-end demo: ringdown of a Gaussian pulse
   single_mode.py     # single-eigenmode (l=m=2) Schwarzschild ringdown and fit
+  random_initial_data.py  # random Chebyshev x harmonic data: evolve and save each l
   plot_waveforms.py  # plot r psi_4 (or strain) from a saved waveform .npz
   stability_excision_test.py  # long runs: centered vs one-sided horizon stencils
 tests/
@@ -368,6 +432,7 @@ tests/
   test_kerr.py           #  5 tests: Kerr QNM vs tables, spin trend, pole parity
   test_spectral_grid.py  # 23 tests: spectral grid, log-uniform map, detectors
   test_numba_backend.py  # 92 tests: numba/CUDA backends vs numpy
+  test_initial_data.py   # 20 tests: Chebyshev x harmonic initial data, covariance, script
 ```
 
 ### `Grid` (`grid.py`)
@@ -466,6 +531,30 @@ will need.
   — $\psi=A\exp(-((r-r_0)/\sigma_r)^2)\,{_{-2}Y_{\ell m}}(\mu)$. Optional
   `sigma_mu` adds $\exp(-(\mu/\sigma_\mu)^2)$ to suppress the field near the poles
   where $V$ is large.
+- `window_chebyshev_profile(coefficients, r, r_inner, r_outer)` — radial profile
+  $W(r)\sum_k c_k T_k(x)$ and its $r$-derivative, with
+  $x = 2(r-r_\mathrm{in})/(r_\mathrm{out}-r_\mathrm{in})-1$ and the smooth window
+  $W = \exp(1 - 1/(1-x^2))$; zero outside $[r_\mathrm{in}, r_\mathrm{out}]$.
+- `mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer)` —
+  $\psi = \sum_\ell W(r)\sum_k c^\psi_{\ell k}T_k(x)\,{_{-2}Y_{\ell m}}(\mu)$ and
+  $v=\partial_t\psi$ likewise with $c^v_{\ell k}$; the data are rebuilt exactly
+  from the coefficient arrays, shape `(len(ells), n_radial)`, real or complex
+  (all-zero $c^v$ gives time-symmetric data). On the spectral angular grid it
+  raises if `m` is not the grid's or an $\ell$ is outside the grid's basis
+  (`grid.ell`), since the grid would then hold a different function.
+- `random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=None,
+  ell_amplitudes=None, v_amplitude=None, covariance=None, seed=None)` —
+  `mode_data` with real Gaussian coefficients of zero mean. By default they are
+  independent, $c^\psi_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$ (`decay`
+  defaults to 4) and $c^v_{\ell k}$ the same times `v_amplitude` (default 1; 0 for
+  time-symmetric data).
+  `covariance` draws them from a multivariate Gaussian instead: an $N\times N$
+  matrix ($N$ = `len(ells) * n_radial`, index $\ell_{\rm index}\,n_{\rm radial}+k$)
+  is used for $\psi$ and $v$ independently, a $2N\times 2N$ matrix is the
+  covariance of the joint vector $[c^\psi, c^v]$ and so also correlates $\psi$
+  with $v$. Options the covariance would override (`decay`, `ell_amplitudes`, and
+  `v_amplitude` with a joint covariance) raise if given with it. Returns `(psi, v, coefficients)`, where `coefficients` holds
+  everything needed to call `mode_data` again. Keep `r_inner` outside the horizon.
 
 ### Diagnostics (`diagnostics.py`)
 
@@ -487,7 +576,7 @@ will need.
 
 ## Validation
 
-The solver is tested at every layer (243 tests total; run with `pytest`):
+The solver is tested at every layer (263 tests total; run with `pytest`):
 
 | Layer | File | What it checks |
 |---|---|---|
@@ -498,6 +587,7 @@ The solver is tested at every layer (243 tests total; run with `pytest`):
 | Kerr | `test_kerr.py` | $a\neq0$ QNM vs. tables, prograde-spin trend, pole parity |
 | Spectral grid, log-uniform map | `test_spectral_grid.py` | exact $\ell$ projections and angular eigenvalues, map derivatives, Lagrange detectors, $a=0$ QNM |
 | Backends | `test_numba_backend.py` | numba and CUDA match numpy to round-off (skipped without numba or a GPU) |
+| Initial data | `test_initial_data.py` | Chebyshev × harmonic data: derivative, exact $\ell$ projection, rejected inputs, covariance of the random coefficients, the script |
 
 **Schwarzschild $\ell=m=2$.** Extracted $M\omega = 0.3717 - 0.0904\,i$ vs. the
 known $0.3737 - 0.0890\,i$ (<2% error at $N_r=100$, $N_\mu=16$); the $N_r$

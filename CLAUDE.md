@@ -45,7 +45,8 @@ re-exported from `pyteukolsky/__init__.py`.
 3. **`Evolution` (`evolve.py`)** — RK4 method-of-lines time driver, CFL timestep,
    detectors, snapshot/waveform I/O. Owns a `TeukolskyRHS`.
 
-Plus two leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`) and
+Plus two leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`, and the
+Chebyshev x `_{-2}Y_lm` data `mode_data`, `random_mode_data`) and
 `diagnostics.py` (`project_swsh`, `fit_qnm_frequency`).
 
 ### Key design decisions (the non-obvious parts)
