@@ -145,3 +145,103 @@ def gaussian_pulse(grid, r0, sigma_r, ell=2, m=2, spin=-2,
         psi = psi * np.exp(-(MU / sigma_mu)**2)
 
     return psi.astype(complex)
+
+
+# ----------------------------------------------------------------------
+# Initial data from angular modes x Chebyshev radial basis
+# ----------------------------------------------------------------------
+def window_chebyshev_profile(coefficients, r, r_inner, r_outer):
+    """Radial profile W(r) * sum_k coefficients[k] T_k(x) and its r-derivative.
+
+    x = 2 (r - r_inner) / (r_outer - r_inner) - 1 maps the support to [-1, 1],
+    and W = exp(1 - 1 / (1 - x^2)) is a smooth window (all derivatives vanish
+    at x = +-1, W = 1 at the centre). Both are zero outside the support.
+
+    Parameters
+    ----------
+    coefficients : array_like, shape (n_radial,)
+    r            : ndarray of radii (any shape)
+    r_inner, r_outer : float, support of the profile
+
+    Returns
+    -------
+    (profile, d_profile_dr), ndarrays of the shape of r.
+    """
+    r = np.asarray(r, dtype=float)
+    half_width = 0.5 * (r_outer - r_inner)
+    x = (r - r_inner) / half_width - 1.0
+    inside = np.abs(x) < 1.0
+    profile = np.zeros_like(r)
+    slope = np.zeros_like(r)
+    xi = x[inside]
+    window = np.exp(1.0 - 1.0 / (1.0 - xi**2))
+    window_slope = window * (-2.0 * xi / (1.0 - xi**2) ** 2)          # dW/dx
+    series = np.polynomial.chebyshev.chebval(xi, coefficients)
+    series_slope = np.polynomial.chebyshev.chebval(
+        xi, np.polynomial.chebyshev.chebder(coefficients))           # d(series)/dx
+    profile[inside] = window * series
+    slope[inside] = (window_slope * series + window * series_slope) / half_width
+    return profile, slope
+
+
+def mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer, spin=-2):
+    """Initial data psi(r, mu) and v = d_t psi as sums over l of a radial
+    profile times _{spin}Y_{l m}(mu):
+
+        psi = sum_l W(r) sum_k psi_coefficients[l, k] T_k(x(r)) Y_lm(mu),
+
+    and the same for v with v_coefficients (window_chebyshev_profile gives
+    W and x). Deterministic: a run is rebuilt exactly from its coefficients.
+
+    Parameters
+    ----------
+    grid  : Grid
+    ells  : sequence of l values (length n_ell)
+    m     : azimuthal number
+    psi_coefficients, v_coefficients : arrays of shape (n_ell, n_radial)
+    r_inner, r_outer : float, radial support (keep r_inner outside the horizon)
+
+    Returns
+    -------
+    (psi, v), complex128 arrays of shape grid.shape
+    """
+    psi_coefficients = np.atleast_2d(psi_coefficients)
+    v_coefficients = np.atleast_2d(v_coefficients)
+    if psi_coefficients.shape[0] != len(ells) or v_coefficients.shape[0] != len(ells):
+        raise ValueError("coefficient arrays need one row per l in ells")
+    psi = np.zeros(grid.shape)
+    v = np.zeros(grid.shape)
+    for ell, psi_row, v_row in zip(ells, psi_coefficients, v_coefficients):
+        angular = swsh(spin, ell, m, grid.MU)
+        psi += window_chebyshev_profile(psi_row, grid.R, r_inner, r_outer)[0] * angular
+        v += window_chebyshev_profile(v_row, grid.R, r_inner, r_outer)[0] * angular
+    return psi.astype(complex), v.astype(complex)
+
+
+def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
+                     ell_amplitudes=None, seed=None, spin=-2):
+    """Random initial data: mode_data with independent Gaussian coefficients
+
+        psi_coefficients[l, k], v_coefficients[l, k] ~ N(0, 1) * s_l * exp(-k / decay),
+
+    k = 0 .. n_radial - 1. `decay` sets how fast the Chebyshev spectrum falls
+    off (larger: rougher data), `ell_amplitudes` the scale s_l of each l
+    (default 1). The highest degree n_radial - 1 fixes the finest radial
+    scale, about (r_outer - r_inner) / n_radial, so choose n_radial for the
+    grid spacing in the support.
+
+    Returns
+    -------
+    psi, v : complex128 arrays of shape grid.shape
+    coefficients : dict with "psi" and "v" (each (n_ell, n_radial)) and the
+        arguments needed to rebuild the data with mode_data
+    """
+    generator = np.random.default_rng(seed)
+    ell_scale = np.ones(len(ells)) if ell_amplitudes is None else np.asarray(ell_amplitudes, float)
+    spectrum = ell_scale[:, None] * np.exp(-np.arange(n_radial) / decay)[None, :]
+    psi_coefficients = generator.standard_normal((len(ells), n_radial)) * spectrum
+    v_coefficients = generator.standard_normal((len(ells), n_radial)) * spectrum
+    psi, v = mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer, spin)
+    coefficients = dict(psi=psi_coefficients, v=v_coefficients, ells=tuple(ells), m=m,
+                        r_inner=r_inner, r_outer=r_outer, spin=spin)
+    return psi, v, coefficients

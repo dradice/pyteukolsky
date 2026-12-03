@@ -1,0 +1,98 @@
+"""Tests for the Chebyshev x spin-weighted-harmonic initial data
+(window_chebyshev_profile, mode_data, random_mode_data)."""
+
+import numpy as np
+import pytest
+
+from pyteukolsky import (Grid, swsh, mode_data, random_mode_data,
+                         window_chebyshev_profile)
+
+R_INNER, R_OUTER = 3.0, 20.0
+AZIMUTHAL = 2
+ELLS = (2, 3, 4)
+
+
+def spectral_grid():
+    return Grid(1.9, 60.0, Nmu=12, Nr=200, order=4, angular="spectral", m=AZIMUTHAL)
+
+
+def test_profile_vanishes_outside_support_and_is_window_times_series():
+    radii = np.linspace(1.0, 30.0, 2001)
+    coefficients = np.array([0.7, -0.3, 0.2, 0.05])
+    profile, slope = window_chebyshev_profile(coefficients, radii, R_INNER, R_OUTER)
+    outside = (radii <= R_INNER) | (radii >= R_OUTER)
+    assert np.all(profile[outside] == 0.0) and np.all(slope[outside] == 0.0)
+    # at the centre of the support the window is 1 and x = 0
+    centre = 0.5 * (R_INNER + R_OUTER)
+    value, _ = window_chebyshev_profile(coefficients, np.array([centre]), R_INNER, R_OUTER)
+    assert np.isclose(value[0], np.polynomial.chebyshev.chebval(0.0, coefficients), rtol=1e-14)
+
+
+def test_profile_derivative_matches_finite_difference():
+    radii = np.linspace(R_INNER + 0.5, R_OUTER - 0.5, 301)
+    coefficients = np.random.default_rng(1).standard_normal(10)
+    step = 1e-5
+    _, slope = window_chebyshev_profile(coefficients, radii, R_INNER, R_OUTER)
+    above, _ = window_chebyshev_profile(coefficients, radii + step, R_INNER, R_OUTER)
+    below, _ = window_chebyshev_profile(coefficients, radii - step, R_INNER, R_OUTER)
+    centred_difference = (above - below) / (2 * step)
+    assert np.max(np.abs(slope - centred_difference)) < 1e-7 * np.max(np.abs(slope))
+
+
+def test_mode_data_projects_back_onto_each_ell():
+    """2 pi sum_mu weight Y_l psi gives the radial profile of that l exactly."""
+    grid = spectral_grid()
+    generator = np.random.default_rng(2)
+    psi_coefficients = generator.standard_normal((len(ELLS), 8))
+    v_coefficients = generator.standard_normal((len(ELLS), 8))
+    psi, v = mode_data(grid, ELLS, AZIMUTHAL, psi_coefficients, v_coefficients, R_INNER, R_OUTER)
+    assert psi.shape == grid.shape and psi.dtype == np.complex128
+    mu = grid.mu_interior
+    for row, ell in enumerate(ELLS):
+        projector = 2 * np.pi * grid.mu_weights * swsh(-2, ell, AZIMUTHAL, mu)
+        for field, coefficients in ((psi, psi_coefficients), (v, v_coefficients)):
+            projected = projector @ field
+            expected, _ = window_chebyshev_profile(coefficients[row], grid.r, R_INNER, R_OUTER)
+            assert np.max(np.abs(projected - expected)) < 1e-12 * np.max(np.abs(expected))
+
+
+def test_mode_data_on_finite_difference_grid_interior():
+    grid = Grid(1.9, 60.0, Nmu=16, Nr=100)
+    psi, v = mode_data(grid, (2,), AZIMUTHAL, [[1.0, 0.5]], [[0.0, 1.0]], R_INNER, R_OUTER)
+    rows = slice(grid.ghost_mu, grid.ghost_mu + grid.Nmu)
+    assert np.all(np.isfinite(psi[rows])) and np.all(np.isfinite(v[rows]))
+    assert np.max(np.abs(psi[rows])) > 0
+
+
+def test_mode_data_rejects_wrong_number_of_rows():
+    grid = spectral_grid()
+    with pytest.raises(ValueError):
+        mode_data(grid, ELLS, AZIMUTHAL, np.ones((2, 4)), np.ones((3, 4)), R_INNER, R_OUTER)
+
+
+def test_random_mode_data_is_reproducible_and_rebuilt_from_coefficients():
+    grid = spectral_grid()
+    psi, v, coefficients = random_mode_data(grid, ELLS, AZIMUTHAL, n_radial=12,
+                                            r_inner=R_INNER, r_outer=R_OUTER, seed=7)
+    psi_again, v_again, _ = random_mode_data(grid, ELLS, AZIMUTHAL, n_radial=12,
+                                             r_inner=R_INNER, r_outer=R_OUTER, seed=7)
+    assert np.array_equal(psi, psi_again) and np.array_equal(v, v_again)
+    assert coefficients["psi"].shape == (len(ELLS), 12)
+    rebuilt_psi, rebuilt_v = mode_data(grid, coefficients["ells"], coefficients["m"],
+                                       coefficients["psi"], coefficients["v"],
+                                       coefficients["r_inner"], coefficients["r_outer"],
+                                       coefficients["spin"])
+    assert np.array_equal(psi, rebuilt_psi) and np.array_equal(v, rebuilt_v)
+
+
+def test_random_mode_data_spectrum_and_ell_scale():
+    """Coefficients fall off as exp(-k / decay) on average, and an l with scale 0 is absent."""
+    grid = spectral_grid()
+    n_radial, decay = 16, 3.0
+    _, _, coefficients = random_mode_data(grid, ELLS, AZIMUTHAL, n_radial, R_INNER, R_OUTER,
+                                          decay=decay, ell_amplitudes=[1.0, 0.0, 1.0], seed=3)
+    assert np.all(coefficients["psi"][1] == 0.0) and np.all(coefficients["v"][1] == 0.0)
+    # with the exp(-k / decay) factor divided out the draws are standard normal
+    draws = np.concatenate([coefficients[key][[0, 2]] for key in ("psi", "v")])
+    standardised = draws * np.exp(np.arange(n_radial) / decay)[None, :]
+    assert 0.6 < np.std(standardised) < 1.4

@@ -350,7 +350,7 @@ pyteukolsky/
   grid.py            # Grid: coordinates, FD operators, ghost fills
   equation.py        # TeukolskyRHS: precomputed coefficients + rhs()
   evolve.py          # Evolution: state, RK4 stepping, run loop, detectors, I/O
-  initialdata.py     # swsh(), gaussian_pulse(), Jacobi polynomials
+  initialdata.py     # swsh(), gaussian_pulse(), mode_data(), random_mode_data(), Jacobi polynomials
   diagnostics.py     # project_swsh(), fit_qnm_frequency(), psi4_kinnersley()
   _numba_rhs.py      # backend="numba" kernels
   _cuda_rhs.py       # backend="cuda" kernels
@@ -466,6 +466,19 @@ will need.
   — $\psi=A\exp(-((r-r_0)/\sigma_r)^2)\,{_{-2}Y_{\ell m}}(\mu)$. Optional
   `sigma_mu` adds $\exp(-(\mu/\sigma_\mu)^2)$ to suppress the field near the poles
   where $V$ is large.
+- `window_chebyshev_profile(coefficients, r, r_inner, r_outer)` — radial profile
+  $W(r)\sum_k c_k T_k(x)$ and its $r$-derivative, with
+  $x = 2(r-r_\mathrm{in})/(r_\mathrm{out}-r_\mathrm{in})-1$ and the smooth window
+  $W = \exp(1 - 1/(1-x^2))$; zero outside $[r_\mathrm{in}, r_\mathrm{out}]$.
+- `mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer)` —
+  $\psi = \sum_\ell W(r)\sum_k c^\psi_{\ell k}T_k(x)\,{_{-2}Y_{\ell m}}(\mu)$ and
+  $v=\partial_t\psi$ likewise with $c^v_{\ell k}$; the data are rebuilt exactly
+  from the coefficient arrays, shape `(len(ells), n_radial)`.
+- `random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
+  ell_amplitudes=None, seed=None)` — `mode_data` with independent coefficients
+  $c_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$; returns `(psi, v,
+  coefficients)`, where `coefficients` holds everything needed to call `mode_data`
+  again. Keep `r_inner` outside the horizon.
 
 ### Diagnostics (`diagnostics.py`)
 
