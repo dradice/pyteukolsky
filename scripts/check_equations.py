@@ -42,6 +42,17 @@ Two checks:
         drdx = r r_t/(r + r_t),   d2rdx2 = drdx r_t^2/(r + r_t)^2,
     and Grid.drr computes d^2f/dr^2 = (f_xx - (d2rdx2/drdx) f_x)/drdx^2.
     Both are checked against the chain rule.
+
+  CHECK 7 (QNM excitation, pyteukolsky.excitation):
+    (a) the Laplace transform psi_hat = int_0^inf exp(i w t) psi dt of the a = 0
+        single-l equation is
+          Delta psi_hat'' + (C_r - i w B) psi_hat' + (A w^2 - i w C_v - lam) psi_hat
+              = -(A v0 - i w A psi0 - B psi0' - C_v psi0);
+    (b) with weight = Delta^2 (r-2)^(-4 i w) and p = weight Delta, the operator
+        times weight is (p psi')' + weight (A w^2 - i w C_v - lam) psi;
+    (c) the coefficients of the recurrence for the series about r = 2
+        (excitation.horizon_series) follow from the equation in x = r - 2;
+    (d) p (R1 R2' - R1' R2) is independent of r for two solutions.
 """
 import sympy as sp
 
@@ -308,3 +319,66 @@ f_rr_true = sp.Subs(sp.diff(f(r_map), r_map, 2), r_map, r_of_x).doit()
 res_drr = sp.simplify(f_rr_code - f_rr_true)
 print("\n--- 6c: Grid.drr, f_rr = (f_xx - (d2rdx2/drdx) f_x)/drdx^2 ---")
 print("  residual =", res_drr, " ->", "OK" if res_drr == 0 else "MISMATCH")
+
+
+# ======================================================================
+# CHECK 7 : QNM excitation (pyteukolsky.excitation), a = 0, M = 1
+# ======================================================================
+print()
+print("#"*70)
+print("CHECK 7 : Laplace transform, Sturm-Liouville form and horizon series")
+print("#"*70)
+
+rx, w, tt = sp.symbols('r omega t')
+ell_s = sp.Symbol('l')
+lam_s = (ell_s - 2)*(ell_s + 3)
+A_s, B_s = rx**2 + 2*rx, 4*rx
+Cv_s, Cr_s, D_s = 4*rx + 6, 6*rx - 6, rx**2 - 2*rx
+
+# (a) d_t -> -i w after integrating by parts from t = 0:
+#     L[d_t psi] = -psi0 - i w psi_hat,  L[d_tt psi] = -v0 + i w psi0 - w^2 psi_hat.
+P_hat = sp.Function('P')(rx)
+p0, v0f = sp.Function('psi0')(rx), sp.Function('v0')(rx)
+transform_t = -p0 - sp.I*w*P_hat
+transform_tt = -v0f + sp.I*w*p0 - w**2*P_hat
+transform_tr = sp.diff(transform_t, rx)
+pde = (A_s*transform_tt - B_s*transform_tr - Cv_s*transform_t
+       - D_s*sp.diff(P_hat, rx, 2) - Cr_s*sp.diff(P_hat, rx) + lam_s*P_hat)
+claimed = -(D_s*sp.diff(P_hat, rx, 2) + (Cr_s - sp.I*w*B_s)*sp.diff(P_hat, rx)
+            + (A_s*w**2 - sp.I*w*Cv_s - lam_s)*P_hat) \
+          - (A_s*v0f - sp.I*w*A_s*p0 - B_s*sp.diff(p0, rx) - Cv_s*p0)
+res_a = sp.simplify(sp.expand(pde - claimed))
+print("\n--- 7a: Laplace-transformed equation and source ---")
+print("  residual =", res_a, " ->", "OK" if res_a == 0 else "MISMATCH")
+
+# (b) Sturm-Liouville form: (p f')' = weight (Delta f'' + (C_r - i w B) f')
+weight_s = D_s**2*sp.exp(-4*sp.I*w*sp.log(rx - 2))
+p_s = weight_s*D_s
+fx = sp.Function('f')(rx)
+res_b = sp.simplify(sp.diff(p_s*sp.diff(fx, rx), rx)
+                    - weight_s*(D_s*sp.diff(fx, rx, 2) + (Cr_s - sp.I*w*B_s)*sp.diff(fx, rx)))
+print("\n--- 7b: (p f')' = weight [Delta f'' + (C_r - i w B) f'] ---")
+print("  residual =", res_b, " ->", "OK" if res_b == 0 else "MISMATCH")
+
+# (c) horizon series: with x = r - 2 the equation is
+#     (2x + x^2) f'' + (P0 + P1 x) f' + (Q0 + Q1 x + Q2 x^2) f = 0
+xs = sp.Symbol('x')
+first_x = sp.expand((Cr_s - sp.I*w*B_s).subs(rx, xs + 2))
+zeroth_x = sp.expand((A_s*w**2 - sp.I*w*Cv_s - lam_s).subs(rx, xs + 2))
+P0, P1 = 6 - 8*sp.I*w, 6 - 4*sp.I*w
+Q0, Q1, Q2 = 8*w**2 - 14*sp.I*w - lam_s, 6*w**2 - 4*sp.I*w, w**2
+res_c = [sp.simplify(first_x - (P0 + P1*xs)),
+         sp.simplify(zeroth_x - (Q0 + Q1*xs + Q2*xs**2)),
+         sp.simplify(sp.expand(D_s.subs(rx, xs + 2)) - (2*xs + xs**2))]
+print("\n--- 7c: coefficients of the horizon-series recurrence ---")
+print("  residuals =", res_c, " ->", "OK" if all(r == 0 for r in res_c) else "MISMATCH")
+
+# (d) d/dr [p (R1 R2' - R1' R2)] = 0 when R1, R2 solve the homogeneous equation
+R1, R2 = sp.Function('R1')(rx), sp.Function('R2')(rx)
+second_of = lambda R: -((Cr_s - sp.I*w*B_s)*sp.diff(R, rx)
+                        + (A_s*w**2 - sp.I*w*Cv_s - lam_s)*R)/D_s
+wronskian = p_s*(R1*sp.diff(R2, rx) - sp.diff(R1, rx)*R2)
+dW = sp.diff(wronskian, rx).subs({sp.diff(R1, rx, 2): second_of(R1), sp.diff(R2, rx, 2): second_of(R2)})
+res_d = sp.simplify(dW)
+print("\n--- 7d: p W independent of r ---")
+print("  residual =", res_d, " ->", "OK" if res_d == 0 else "MISMATCH")

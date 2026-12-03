@@ -574,6 +574,20 @@ will need.
   (Kerr) it does linear regression on $\log|\psi|$ and the unwrapped phase.
   Returns $(\omega_R>0,\ \omega_I<0)$.
 
+### QNM excitation coefficients (`excitation.py`)
+
+For $a=0$ and one $\ell$, `excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0)`
+returns the complex amplitude $C_n$ with which the QNM of frequency $\omega_n$ appears in the
+evolution of the initial data $(\psi_0, v_0)$ (their $\ell$-coefficients on `r_grid`, which
+must cover the support). It is the residue of the radial Green's function,
+$C_n = i\,I(\omega_n)/(pW)'(\omega_n)$, with $I$ the overlap of the Laplace-transform source
+with the solution regular at the horizon and $pW$ the scaled Wronskian of that solution and
+the outgoing one. At a radius $r$ outside the support the field contains
+$C_n R_{\rm up}(\omega_n, r)\,e^{-i\omega_n t}$ (`outgoing_solution` gives $R_{\rm up}$), and
+the waveform $r\psi$ at large $r$ contains $C_n e^{-i\omega_n u}$. The derivation, the
+numerical method and the checks are in `docs/qnm_excitation.tex` (PDF alongside);
+`tests/test_excitation.py` compares $C_0$ with fits to evolutions.
+
 ## Validation
 
 The solver is tested at every layer (263 tests total; run with `pytest`):

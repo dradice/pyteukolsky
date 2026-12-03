@@ -1,0 +1,210 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\newcommand{\dd}{\mathrm{d}}
+\newcommand{\Rin}{R_{\mathrm{in}}}
+\newcommand{\Rup}{R_{\mathrm{up}}}
+
+\title{Quasinormal-mode excitation coefficients of \texttt{pyteukolsky} initial data}
+\author{Notes for \texttt{pyteukolsky.excitation}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\noindent
+Given initial data $(\psi_0, v_0)$ for one $\ell$ mode on Schwarzschild, the module
+\texttt{pyteukolsky.excitation} computes the complex amplitude $C_n$ with which each
+quasinormal mode (QNM) appears in the evolved field. These notes derive the formula it
+uses, describe how each ingredient is computed, and list the checks. Units are $M=1$.
+
+\section{The equation}
+
+\texttt{pyteukolsky} evolves $\psi=(r-ia\cos\theta)^4\psi_4$, with $\psi_4$ in the
+horizon-regular tetrad of Campanelli \textit{et al.}~\cite{Campanelli:2000nc}, in ingoing
+Kerr--Schild time $t$. For $a=0$, one azimuthal number $m$ and one $\ell$ (the $\ell$
+modes do not couple at $a=0$), Eq.~(32) of Ref.~\cite{Campanelli:2000nc} becomes
+\begin{equation}
+  A\,\psi_{tt} - B\,\psi_{tr} - C_v\,\psi_t - \Delta\,\psi_{rr} - C_r\,\psi_r + \lambda\,\psi = 0,
+  \label{eq:mode}
+\end{equation}
+with
+\begin{equation}
+  A = r^2+2r,\quad B = 4r,\quad C_v = 4r+6,\quad C_r = 6r-6,\quad \Delta = r^2-2r,\quad
+  \lambda = (\ell-2)(\ell+3).
+\end{equation}
+The constant $\lambda$ is Teukolsky's $s=-2$ angular eigenvalue at $a\omega=0$,
+$(\ell-s)(\ell+s+1)=(\ell-1)(\ell+2)$~\cite{Teukolsky:1973ha}, shifted by the $-4$ that the
+rescaled field carries. The state is $(\psi, v)$ with $v=\partial_t\psi$; the initial
+data are $\psi_0(r)=\psi(0,r)$ and $v_0(r)=v(0,r)$, the $\ell$-coefficients of the data.
+
+\section{Laplace transform}
+
+Define $\hat\psi(\omega,r)=\int_0^\infty e^{i\omega t}\psi(t,r)\,\dd t$, which exists for
+$\operatorname{Im}\omega>0$ large enough. Integration by parts gives
+$\widehat{\psi_t}=-\psi_0-i\omega\hat\psi$ and
+$\widehat{\psi_{tt}}=-v_0+i\omega\psi_0-\omega^2\hat\psi$, so Eq.~\eqref{eq:mode} becomes
+\begin{equation}
+  \Delta\hat\psi'' + (C_r-i\omega B)\,\hat\psi' + (A\omega^2-i\omega C_v-\lambda)\,\hat\psi
+  = -S(\omega,r),
+  \qquad
+  S = A v_0 - i\omega A\psi_0 - B\psi_0' - C_v\psi_0 .
+  \label{eq:radial}
+\end{equation}
+The initial data enter only through the source $S$, as in the Green's-function treatments
+of Refs.~\cite{Andersson:1996cm,Berti:2006wq,Ansorg:2016ztf}.
+
+\paragraph{Sturm--Liouville form.} With
+\begin{equation}
+  w(\omega,r) = \Delta^2\,(r-2)^{-4i\omega},\qquad p = w\,\Delta ,
+\end{equation}
+one has $(p f')' = w\,[\Delta f'' + (C_r-i\omega B) f']$, so Eq.~\eqref{eq:radial} times
+$w$ reads
+\begin{equation}
+  (p\,\hat\psi')' + w\,(A\omega^2-i\omega C_v-\lambda)\,\hat\psi = -w\,S .
+\end{equation}
+
+\section{Green's function and residues}
+
+Let $\Rin$ and $\Rup$ solve the homogeneous equation, with
+\begin{itemize}
+\item $\Rin$ regular at the horizon: $\Rin=\sum_k a_k (r-2)^k$, $a_0=1$. (The other
+  solution behaves as $(r-2)^{-3+4i\omega}$.)
+\item $\Rup$ outgoing: $\Rup = e^{i\omega h}\,\Phi(2/r)/r$ with $h=r+4\ln(r/2)$ and
+  $\Phi(0)=1$, so that $r\,e^{-i\omega h}\Rup\to1$ as $r\to\infty$.
+\end{itemize}
+Their scaled Wronskian $pW = p\,(\Rin\Rup'-\Rin'\Rup)$ does not depend on $r$, and it
+vanishes exactly when the two solutions are proportional, i.e.\ at the QNM frequencies
+$\omega_n$~\cite{Andersson:1996cm,Berti:2006wq}. For $r$ outside the support of the data,
+\begin{equation}
+  \hat\psi(\omega,r) = -\,\Rup(\omega,r)\,\frac{I(\omega)}{pW(\omega)},\qquad
+  I(\omega) = \int \Rin(\omega,r')\,w(\omega,r')\,S(\omega,r')\,\dd r' .
+  \label{eq:green}
+\end{equation}
+The inverse transform $\psi=(2\pi)^{-1}\int e^{-i\omega t}\hat\psi\,\dd\omega$, taken
+along a line above the real axis and closed in the lower half plane, picks up $-2\pi i$
+times the residues at the zeros of $pW$. Each simple zero gives
+\begin{equation}
+  \psi(t,r) \supset C_n\,\Rup(\omega_n,r)\,e^{-i\omega_n t},\qquad
+  \boxed{\,C_n = \frac{i\,I(\omega_n)}{(pW)'(\omega_n)}\,},
+  \label{eq:Cn}
+\end{equation}
+where the prime on $pW$ is $\dd/\dd\omega$. Since $r\,e^{-i\omega h}\Rup\to1$, the
+waveform $r\psi$ at large $r$ contains $C_n e^{-i\omega_n u}$ with $u=t-h(r)$. For real
+data the mode at $-\bar\omega_n$ has coefficient $\bar C_n$, and the real field contains
+$2\operatorname{Re}[C_n\Rup e^{-i\omega_n t}]$.
+
+Closing the contour also leaves the branch cut along the negative imaginary axis (the
+late-time tail) and the large-$|\omega|$ arcs (the early, direct response); Eq.~\eqref{eq:Cn}
+describes the QNM part only~\cite{Andersson:1996cm,Berti:2006wq,Green:2022htq}.
+
+\paragraph{Convergence of $I$.} At large $r$ the integrand of $I$ grows like the
+outgoing part of $\Rin$; the integral is finite for data that vanish outside a finite range
+of $r$~\cite{Berti:2006wq}, which is the case for the data made by
+\texttt{pyteukolsky.mode\_data}. At the horizon the integrand behaves as
+$(r-2)^{2-4i\omega}$, so it is integrable only for $\operatorname{Im}\omega_n>-3/4$
+(for $\ell=2$, $n\le3$); for higher overtones the data must vanish near the horizon.
+
+\paragraph{Time origin and slicing.} $C_n$ refers to the slice $t=0$ of ingoing
+Kerr--Schild time. A different slicing $t\to t+f(r)$ multiplies the mode functions by
+$e^{-i\omega f}$, and with them $C_n$; only the product of the coefficient and the mode
+function at a fixed point is free of these conventions~\cite{Besson:2024adi}.
+
+\section{Relation to other formulations}
+
+The same coefficient is obtained, for other equations and slicings, in several ways.
+\begin{itemize}
+\item Leaver's Green's-function residue construction in Boyer--Lindquist time and the
+  tortoise coordinate, with excitation factors $B_n=A_{\mathrm{out}}/(2\omega\,
+  \dd A_{\mathrm{in}}/\dd\omega)$ times an integral of the source against the regular
+  solution~\cite{Andersson:1996cm,Berti:2006wq}.
+\item A conserved bilinear form in which QNMs of Kerr are orthogonal: the coefficient is the
+  projection of the data onto the mode, and Green \textit{et al.}\ show that it equals the
+  residue $-i\,(\dd W/\dd\omega)^{-1}\int I\,R\,\Delta^s\,\dd r$ (their Eqs.~(57), (69),
+  (76))~\cite{Green:2022htq}. Eq.~\eqref{eq:Cn} has the same structure; the weight differs
+  because the slicing and the field normalisation differ. The construction carries over
+  to hyperboloidal slices~\cite{Minucci:2026dgo}.
+\item Hyperboloidal slices, on which the QNM eigenfunctions are regular from the horizon to
+  null infinity~\cite{Zenginoglu:2011jz}: Laplace-transform residues on compactified
+  slices~\cite{Ansorg:2016ztf}, and the Keldysh expansion of the resolvent in modes and
+  dual modes~\cite{Besson:2024adi}. Several of these use the minimal gauge reviewed in
+  Ref.~\cite{PanossoMacedo:2024nkw}.
+\end{itemize}
+For sources that act over an extended time, or data that have not yet scattered off the
+potential, the amplitudes depend on time~\cite{Andersson:1996cm,DeAmicis:2025xuh}. For data
+given on one slice with compact support, Eq.~\eqref{eq:Cn} applies once the signal from
+the whole support has reached the observer.
+
+\section{Numerical method}
+
+\paragraph{$\Rin$.} The recurrence for $a_k$ follows from Eq.~\eqref{eq:radial} in
+$x=r-2$: $\Delta=2x+x^2$, $C_r-i\omega B=P_0+P_1x$ and
+$A\omega^2-i\omega C_v-\lambda=Q_0+Q_1x+Q_2x^2$ with $P_0=6-8i\omega$, $P_1=6-4i\omega$,
+$Q_0=8\omega^2-14i\omega-\lambda$, $Q_1=6\omega^2-4i\omega$, $Q_2=\omega^2$, giving
+\begin{equation}
+  a_{k+1} = -\frac{[k(k-1)+P_1k+Q_0]\,a_k + Q_1 a_{k-1} + Q_2 a_{k-2}}{(k+1)(2k+P_0)} .
+\end{equation}
+The series converges for $|r-2|<2$ (the distance to $r=0$). It is summed to $r=2.6$ and
+the equation is integrated outward from there (DOP853, relative tolerance $10^{-12}$). At a
+QNM frequency the outgoing part of $\Rin$ grows outward, so this direction is stable.
+
+\paragraph{$\Rup$.} $\Phi$ is expanded as an asymptotic series in $\sigma=2/r$; the series
+is evaluated, stopped at its smallest term, at a far point
+$r_{\mathrm{far}} = r + L\,e^{i\alpha}$ on a ray in the complex $r$ plane with
+$\alpha=\pi/2-\arg\omega$ and $L=150$, and the equation is integrated inward along the ray.
+On this ray $e^{i\omega r}$ decreases outward, so the inward integration follows the
+growing solution; this is stable even though $\Rup$ grows outward along the real axis
+when $\operatorname{Im}\omega<0$.
+
+\paragraph{$(pW)'(\omega_n)$.} $pW$ is analytic in $\omega$, so its derivative at a simple
+zero is $1/\operatorname{Res}_{\omega_n}(1/pW)$, computed by the trapezoidal rule with 16
+points on a circle of radius $10^{-3}$ around $\omega_n$ (exponentially accurate for an
+analytic integrand).
+
+\paragraph{$I(\omega_n)$.} The trapezoidal rule on a grid over the support, with $\psi_0'$
+from the analytic derivative of the Chebyshev profile
+(\texttt{window\_chebyshev\_profile}). The QNM frequencies themselves are inputs; the
+tests take them from the \texttt{qnm} package~\cite{Stein:2019mop}.
+
+\section{Checks}
+
+\paragraph{Symbolic.} \texttt{scripts/check\_equations.py}, CHECK~7, verifies the
+transformed equation and source, the Sturm--Liouville form, the coefficients of the
+horizon recurrence, and that $pW$ does not depend on $r$.
+
+\paragraph{Unit tests} (\texttt{tests/test\_excitation.py}): the horizon series solves the
+equation to round-off; $\Rin$ does not depend on where the series is joined to the
+integration, $\Rup$ not on the length of the ray, and $pW$ not on the matching radius
+(relative differences below $10^{-8}$); $pW$ vanishes at the QNM frequencies of
+$\ell=2,3,4$; the contour derivative agrees with a centred difference.
+
+\paragraph{Against evolutions.} Chebyshev data supported in $3\le r\le12$ are evolved with
+\texttt{pyteukolsky} (log-uniform radial map, spectral angular grid, order 4) and the
+$\ell$-coefficient is recorded at $r=30$. A least-squares fit with the frequencies of
+$n=0,1,2$ and their mirror modes held fixed gives the $n=0$ coefficient, which is
+compared with $C_0\,\Rup(\omega_0,30)$ from Eq.~\eqref{eq:Cn}. The relative difference is
+the same for far-zone spacings $0.25$ and $0.125$ except at the latest start, so it is set
+by the fit window, not by the evolution:
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+fit start & $\ell=2$ & $\ell=3$ & $\ell=4$ \\
+\midrule
+$t=50$ & $6\times10^{-2}$ & $9\times10^{-2}$ & $1\times10^{-1}$ \\
+$t=70$ & $6\times10^{-4}$ & $7\times10^{-4}$ & $7\times10^{-4}$ \\
+$t=90$ & $8\times10^{-5}$ & $1\times10^{-6}$ & $2\times10^{-6}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+At early starts the omitted overtones ($n\ge3$) and the direct response dominate; at
+$t=90$ the $\ell=2$ difference is set by the tail, which is largest for $\ell=2$. The test
+suite runs this comparison for $\ell=2$ and $4$ with a tolerance of $5\times10^{-4}$.
+
+\bibliographystyle{unsrtnat}
+\bibliography{qnm_excitation}
+
+\end{document}
