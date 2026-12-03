@@ -367,7 +367,7 @@ class Evolution:
     def step(self, dt):
         """Advance state (psi, v) by one RK4 step of size dt."""
         if getattr(self.rhs_obj, "backend", "numpy") == "cuda":
-            self.advance(1, dt)
+            self._advance_on_gpu(1, dt)
             return
         if getattr(self.rhs_obj, "backend", "numpy") == "numba":
             self._step_numba(dt)
@@ -389,12 +389,18 @@ class Evolution:
         this (not repeated step()) between outputs."""
         if n_steps < 0:
             raise ValueError(f"n_steps must be >= 0, got {n_steps}")
-        self._last_dt = dt                     # for provenance(), as in evolve()
-        if getattr(self.rhs_obj, "backend", "numpy") != "cuda":
+        if getattr(self.rhs_obj, "backend", "numpy") == "cuda":
+            self._advance_on_gpu(n_steps, dt)
+        else:
             for _ in range(n_steps):
                 self.step(dt)
-            self._last_t_final = self.t
-            return
+        self._last_dt = dt                     # for provenance(), as in evolve()
+        self._last_t_final = self.t
+
+    def _advance_on_gpu(self, n_steps, dt):
+        """n_steps RK4 steps on the GPU, copying the state there and back once.
+        Records nothing for provenance(): step() uses it for single steps,
+        including the shorter last step of evolve()."""
         from numba import cuda
         cuda_rhs = self.rhs_obj._cuda
         device_psi = cuda.to_device(np.ascontiguousarray(self.psi, dtype=complex))
@@ -403,7 +409,6 @@ class Evolution:
         self.psi = device_psi.copy_to_host()
         self.v = device_v.copy_to_host()
         self.t += n_steps * dt
-        self._last_t_final = self.t
 
     def _step_numba(self, dt):
         """One RK4 step with the numba right-hand side. The arrays for
@@ -460,8 +465,8 @@ class Evolution:
             If given, called with no arguments after every completed RK4
             step.  Intended for progress reporting (e.g. a tqdm update).
             With backend="cuda" and no on_step, the steps between two
-            recordings (or snapshots) are taken on the GPU in one advance()
-            call; with on_step they are taken one at a time, which copies
+            recordings (or snapshots) are taken on the GPU in one block;
+            with on_step they are taken one at a time, which copies
             the state to and from the GPU at every step.
         snapshot_writer : SnapshotWriter or None
             If given (and snapshot_every is not None), each snapshot is
@@ -509,7 +514,7 @@ class Evolution:
                     n_steps = min(n_steps, snapshot_every - step_count % snapshot_every)
                 n_steps = max(n_steps, 1)
             if n_steps > 1:
-                self.advance(n_steps, dt)
+                self._advance_on_gpu(n_steps, dt)
             else:
                 self.step(min(dt, t_final - self.t))
             step_count += n_steps
@@ -548,8 +553,10 @@ class Evolution:
         m, Nr, Nmu, rmin, rmax, order, ghost, dissipation,
         one_sided_horizon, cfl, dt, t_final, record_every, and the git
         commit hash. cfl/dt/t_final/record_every are picked up
-        automatically from the most recent evolve() call (and omitted if
-        evolve() hasn't run yet). Any keyword arguments passed here (e.g.
+        automatically from the most recent evolve() call; advance() also
+        sets dt and t_final (the time reached), but leaves cfl and
+        record_every from any earlier evolve(). Fields not yet set are
+        omitted. Any keyword arguments passed here (e.g.
         basis descriptors) are merged in and take precedence over the
         auto-populated fields.
         """

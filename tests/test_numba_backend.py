@@ -170,3 +170,42 @@ def test_advance_records_dt_and_time_for_provenance(backend):
     record = evo.provenance()
     assert record["dt"] == dt
     assert record["t_final"] == pytest.approx(3 * dt)
+
+
+@pytest.mark.parametrize("backend", ["numpy"] + BACKENDS)
+@pytest.mark.parametrize("on_step", [None, lambda: None], ids=["blocks", "single_steps"])
+def test_evolve_records_full_step_when_last_step_is_shorter(backend, on_step):
+    """evolve() ending on a shorter last step still records the full dt and
+    t_final (on CUDA, step() must not overwrite them). Passing on_step makes
+    the CUDA run take single steps instead of blocks."""
+    grid, rhs = _make_grid_and_rhs(4, "spectral", "loguniform", 0.0, 2, backend,
+                                   one_sided=True, dissipation=0.0, angular_filter=0.0)
+    evo = Evolution(rhs)
+    evo.set_state(gaussian_pulse(grid, r0=8.0, sigma_r=2.0, ell=2, m=2),
+                  np.zeros(grid.shape, dtype=complex))
+    dt = evo.cfl_dt(0.4)
+    evo.evolve(10.5 * dt, dt=dt, record_every=4, on_step=on_step)
+    record = evo.provenance()
+    assert record["dt"] == dt
+    assert record["t_final"] == 10.5 * dt
+    assert evo.t == pytest.approx(10.5 * dt)
+    assert np.allclose(evo.times, [4 * dt, 8 * dt])
+
+
+@pytest.mark.parametrize("backend", ["numpy"] + BACKENDS)
+def test_step_leaves_recorded_dt_and_time_unchanged(backend):
+    """step() records nothing: after advance(), a single step of another
+    size leaves the dt and t_final given by provenance() as they were."""
+    grid, rhs = _make_grid_and_rhs(4, "spectral", "loguniform", 0.0, 2, backend,
+                                   one_sided=True, dissipation=0.0, angular_filter=0.0)
+    evo = Evolution(rhs)
+    evo.set_state(gaussian_pulse(grid, r0=8.0, sigma_r=2.0, ell=2, m=2),
+                  np.zeros(grid.shape, dtype=complex))
+    dt = evo.cfl_dt(0.4)
+    evo.advance(3, dt)
+    time_after_advance = evo.t
+    evo.step(0.5 * dt)
+    record = evo.provenance()
+    assert record["dt"] == dt
+    assert record["t_final"] == time_after_advance
+    assert evo.t == pytest.approx(3.5 * dt)
