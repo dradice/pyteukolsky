@@ -236,9 +236,30 @@ def mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer,
     return psi, v
 
 
+def _draw_with_covariance(generator, covariance, shape, v_amplitude):
+    """Zero-mean Gaussian (psi_coefficients, v_coefficients) of the given shape
+    with the given covariance; see random_mode_data for the two layouts."""
+    n_coefficients = shape[0] * shape[1]
+    if covariance.shape == (n_coefficients, n_coefficients):
+        zero_mean = np.zeros(n_coefficients)
+        psi_flat = generator.multivariate_normal(zero_mean, covariance, check_valid="raise")
+        v_flat = generator.multivariate_normal(zero_mean, covariance, check_valid="raise")
+        return psi_flat.reshape(shape), v_flat.reshape(shape) * v_amplitude
+    if covariance.shape == (2 * n_coefficients, 2 * n_coefficients):
+        joint = generator.multivariate_normal(np.zeros(2 * n_coefficients), covariance,
+                                              check_valid="raise")
+        return joint[:n_coefficients].reshape(shape), joint[n_coefficients:].reshape(shape)
+    raise ValueError(f"covariance must have shape ({n_coefficients}, {n_coefficients}) or "
+                     f"({2 * n_coefficients}, {2 * n_coefficients}) for {shape[0]} l values "
+                     f"and {shape[1]} radial terms, got {covariance.shape}")
+
+
 def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
-                     ell_amplitudes=None, v_amplitude=1.0, seed=None, spin=-2):
-    """Random initial data: mode_data with independent real Gaussian coefficients
+                     ell_amplitudes=None, v_amplitude=1.0, covariance=None,
+                     seed=None, spin=-2):
+    """Random initial data: mode_data with real Gaussian coefficients of zero mean.
+
+    By default the coefficients are independent,
 
         psi_coefficients[l, k] ~ N(0, 1) * s_l * exp(-k / decay),
         v_coefficients[l, k]   ~ N(0, 1) * s_l * exp(-k / decay) * v_amplitude,
@@ -251,6 +272,20 @@ def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
     (r_outer - r_inner) / n_radial, so choose n_radial for the grid spacing
     in the support.
 
+    `covariance` replaces that by a multivariate Gaussian with the given
+    covariance matrix (symmetric, positive semi-definite). With
+    N = len(ells) * n_radial and the coefficients of one field flattened as
+    index = l_index * n_radial + k (psi_coefficients.ravel()):
+
+      shape (N, N)    psi and v are drawn independently, each with this
+                      covariance; v is then multiplied by v_amplitude;
+      shape (2N, 2N)  covariance of the joint vector
+                      [psi_coefficients.ravel(), v_coefficients.ravel()],
+                      which also sets the correlation between psi and v
+                      (v_amplitude is not used).
+
+    decay and ell_amplitudes are not used when covariance is given.
+
     Returns
     -------
     psi, v : complex128 arrays of shape grid.shape
@@ -258,13 +293,18 @@ def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
         arguments needed to rebuild the data with mode_data
     """
     generator = np.random.default_rng(seed)
-    ell_scale = np.ones(len(ells)) if ell_amplitudes is None else np.asarray(ell_amplitudes, float)
-    if ell_scale.shape != (len(ells),):
-        raise ValueError(f"ell_amplitudes needs one value per l in ells ({len(ells)}), "
-                         f"got shape {ell_scale.shape}")
-    spectrum = ell_scale[:, None] * np.exp(-np.arange(n_radial) / decay)[None, :]
-    psi_coefficients = generator.standard_normal((len(ells), n_radial)) * spectrum
-    v_coefficients = generator.standard_normal((len(ells), n_radial)) * spectrum * v_amplitude
+    shape = (len(ells), n_radial)
+    if covariance is None:
+        ell_scale = np.ones(len(ells)) if ell_amplitudes is None else np.asarray(ell_amplitudes, float)
+        if ell_scale.shape != (len(ells),):
+            raise ValueError(f"ell_amplitudes needs one value per l in ells ({len(ells)}), "
+                             f"got shape {ell_scale.shape}")
+        spectrum = ell_scale[:, None] * np.exp(-np.arange(n_radial) / decay)[None, :]
+        psi_coefficients = generator.standard_normal(shape) * spectrum
+        v_coefficients = generator.standard_normal(shape) * spectrum * v_amplitude
+    else:
+        psi_coefficients, v_coefficients = _draw_with_covariance(
+            generator, np.asarray(covariance, dtype=float), shape, v_amplitude)
     psi, v = mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer, spin)
     coefficients = dict(psi=psi_coefficients, v=v_coefficients, ells=tuple(ells), m=m,
                         r_inner=r_inner, r_outer=r_outer, spin=spin)

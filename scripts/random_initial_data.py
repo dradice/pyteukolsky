@@ -45,6 +45,13 @@ Repeat a saved run exactly, on a finer grid and on the GPU:
         --coefficients random_data.npz --far_spacing 0.25 --backend cuda \\
         --stem random_data_fine
 
+Coefficients drawn from a multivariate Gaussian with a covariance of your
+choice, saved beforehand with np.save (shape (N, N) or (2N, 2N), with
+N = number of l times n_radial; see pyteukolsky.random_mode_data):
+
+    ~/local/miniforge/bin/python scripts/random_initial_data.py \\
+        --ells 2 3 --n_radial 8 --covariance my_covariance.npy --stem correlated
+
 Extract farther out and run longer (keep rmax beyond the largest radius plus
 the run time, so that nothing returns from the outer boundary):
 
@@ -85,6 +92,9 @@ def parse_args(argv=None):
                       help="scale of each l (default 1 for all)")
     data.add_argument("--v_amplitude", type=float, default=1.0,
                       help="size of v = d_t psi relative to psi; 0 is time-symmetric")
+    data.add_argument("--covariance", default=None,
+                      help=".npy file with the covariance matrix of the coefficients "
+                           "(see random_mode_data); replaces --decay and --ell_amplitudes")
     data.add_argument("--seed", type=int, default=1, help="seed of the random coefficients")
     data.add_argument("--coefficients", default=None,
                       help=".npz of an earlier run: rebuild its initial data exactly "
@@ -142,7 +152,8 @@ def initial_data(args, grid_for):
     psi, v, coefficients = random_mode_data(
         grid, tuple(args.ells), args.m, args.n_radial, args.r_inner, args.r_outer,
         decay=args.decay, ell_amplitudes=args.ell_amplitudes,
-        v_amplitude=args.v_amplitude, seed=args.seed)
+        v_amplitude=args.v_amplitude, seed=args.seed,
+        covariance=None if args.covariance is None else np.load(args.covariance))
     return grid, psi, v, coefficients
 
 

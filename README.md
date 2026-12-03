@@ -158,7 +158,7 @@ python scripts/run_example.py
 # Random Chebyshev x harmonic initial data: evolve, save the waveform of each l
 python scripts/random_initial_data.py
 
-# Test suite (255 tests; the 92 in test_numba_backend.py need numba, and 46
+# Test suite (260 tests; the 92 in test_numba_backend.py need numba, and 46
 # of those also need a CUDA GPU; tests without them are skipped)
 pytest
 ```
@@ -186,6 +186,10 @@ python scripts/random_initial_data.py --ells 2 --v_amplitude 0 --seed 11 --stem 
 python scripts/random_initial_data.py --r_inner 2.5 --r_outer 12 --n_radial 16 \
     --decay 8 --ell_amplitudes 1 1 2 --stem rough
 
+# coefficients from a multivariate Gaussian with your covariance (saved with np.save)
+python scripts/random_initial_data.py --ells 2 3 --n_radial 8 \
+    --covariance my_covariance.npy --stem correlated
+
 # repeat a saved run exactly, on a finer grid and on the GPU
 python scripts/random_initial_data.py --coefficients random_data.npz \
     --far_spacing 0.25 --backend cuda --stem random_data_fine
@@ -202,6 +206,14 @@ grid = Grid(1.997, 300.0, Nmu=3, Nr=796, order=4, rmap="loguniform",
 # random coefficients; `coefficients` is all that is needed to rebuild the data
 psi, v, coefficients = random_mode_data(grid, ells=(2, 3, 4), m=2, n_radial=12,
                                         r_inner=3.0, r_outer=20.0, seed=1)
+
+# correlated coefficients: any covariance matrix over the (l, k) coefficients
+import numpy as np
+k = np.arange(12)
+smooth = np.exp(-0.5 * (k[:, None] - k[None, :])**2 / 2.0**2) * np.exp(-(k[:, None] + k[None, :]) / 4.0)
+covariance = np.kron(np.eye(3), smooth)            # the same for each l, no l-l correlation
+psi, v, coefficients = random_mode_data(grid, (2, 3, 4), 2, n_radial=12, r_inner=3.0,
+                                        r_outer=20.0, covariance=covariance, seed=1)
 
 # or coefficients of your choice: one row per l, one column per Chebyshev term
 psi, v = mode_data(grid, ells=(2,), m=2,
@@ -419,6 +431,7 @@ tests/
   test_kerr.py           #  5 tests: Kerr QNM vs tables, spin trend, pole parity
   test_spectral_grid.py  # 23 tests: spectral grid, log-uniform map, detectors
   test_numba_backend.py  # 92 tests: numba/CUDA backends vs numpy
+  test_initial_data.py   # 17 tests: Chebyshev x harmonic initial data, covariance, script
 ```
 
 ### `Grid` (`grid.py`)
@@ -529,12 +542,16 @@ will need.
   raises if `m` is not the grid's or an $\ell$ is outside the grid's basis
   (`grid.ell`), since the grid would then hold a different function.
 - `random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
-  ell_amplitudes=None, v_amplitude=1.0, seed=None)` — `mode_data` with
-  independent real coefficients
-  $c^\psi_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$ and $c^v_{\ell k}$
-  the same times `v_amplitude` (0 for time-symmetric data); returns `(psi, v,
-  coefficients)`, where `coefficients` holds everything needed to call `mode_data`
-  again. Keep `r_inner` outside the horizon.
+  ell_amplitudes=None, v_amplitude=1.0, covariance=None, seed=None)` —
+  `mode_data` with real Gaussian coefficients of zero mean. By default they are
+  independent, $c^\psi_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$ and
+  $c^v_{\ell k}$ the same times `v_amplitude` (0 for time-symmetric data).
+  `covariance` draws them from a multivariate Gaussian instead: an $N\times N$
+  matrix ($N$ = `len(ells) * n_radial`, index $\ell_{\rm index}\,n_{\rm radial}+k$)
+  is used for $\psi$ and $v$ independently, a $2N\times 2N$ matrix is the
+  covariance of the joint vector $[c^\psi, c^v]$ and so also correlates $\psi$
+  with $v$. Returns `(psi, v, coefficients)`, where `coefficients` holds
+  everything needed to call `mode_data` again. Keep `r_inner` outside the horizon.
 
 ### Diagnostics (`diagnostics.py`)
 
@@ -556,7 +573,7 @@ will need.
 
 ## Validation
 
-The solver is tested at every layer (243 tests total; run with `pytest`):
+The solver is tested at every layer (260 tests total; run with `pytest`):
 
 | Layer | File | What it checks |
 |---|---|---|
@@ -567,6 +584,7 @@ The solver is tested at every layer (243 tests total; run with `pytest`):
 | Kerr | `test_kerr.py` | $a\neq0$ QNM vs. tables, prograde-spin trend, pole parity |
 | Spectral grid, log-uniform map | `test_spectral_grid.py` | exact $\ell$ projections and angular eigenvalues, map derivatives, Lagrange detectors, $a=0$ QNM |
 | Backends | `test_numba_backend.py` | numba and CUDA match numpy to round-off (skipped without numba or a GPU) |
+| Initial data | `test_initial_data.py` | Chebyshev × harmonic data: derivative, exact $\ell$ projection, rejected inputs, covariance of the random coefficients, the script |
 
 **Schwarzschild $\ell=m=2$.** Extracted $M\omega = 0.3717 - 0.0904\,i$ vs. the
 known $0.3737 - 0.0890\,i$ (<2% error at $N_r=100$, $N_\mu=16$); the $N_r$

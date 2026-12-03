@@ -161,3 +161,71 @@ def test_random_initial_data_script_runs_and_repeats_from_its_output(tmp_path):
     for key in ("times", "mode_l2_r20", "mode_l3_r20", "psi_coefficients", "v_coefficients"):
         assert np.array_equal(a[key], b[key]), key
     assert a["mode_l2_r20"].shape == a["times"].shape and np.all(np.isfinite(a["mode_l2_r20"]))
+
+
+def small_grid():
+    return Grid(1.9, 60.0, Nmu=3, Nr=20, order=4, angular="spectral", m=AZIMUTHAL)   # l = 2..4
+
+
+def test_covariance_fixes_the_layout_of_the_coefficients():
+    """A rank-one covariance u u^T makes every draw a multiple of u, which pins
+    down the flattening index = l_index * n_radial + k."""
+    grid = small_grid()
+    n_radial = 4
+    direction = np.arange(1.0, len(ELLS) * n_radial + 1)           # 1..12
+    _, _, coefficients = random_mode_data(grid, ELLS, AZIMUTHAL, n_radial, R_INNER, R_OUTER,
+                                          covariance=np.outer(direction, direction),
+                                          v_amplitude=0.5, seed=8)
+    expected_shape = direction.reshape(len(ELLS), n_radial)
+    for key in ("psi", "v"):
+        ratio = coefficients[key] / expected_shape
+        assert np.allclose(ratio, ratio[0, 0], rtol=1e-6, atol=0)
+    # psi and v are independent draws in this layout
+    assert not np.isclose(coefficients["psi"][0, 0], coefficients["v"][0, 0] / 0.5)
+
+
+def test_joint_covariance_correlates_psi_and_v():
+    """Joint (2N, 2N) covariance [[C, 2C], [2C, 4C]] forces v = 2 psi."""
+    grid = small_grid()
+    n_radial = 3
+    n = len(ELLS) * n_radial
+    factor = np.random.default_rng(0).standard_normal((n, n))
+    block = factor @ factor.T
+    joint = np.block([[block, 2 * block], [2 * block, 4 * block]])
+    psi, v, coefficients = random_mode_data(grid, ELLS, AZIMUTHAL, n_radial, R_INNER, R_OUTER,
+                                            covariance=joint, seed=9)
+    scale = np.max(np.abs(coefficients["psi"]))
+    assert np.max(np.abs(coefficients["v"] - 2 * coefficients["psi"])) < 1e-6 * scale
+    rebuilt_psi, rebuilt_v = mode_data(grid, ELLS, AZIMUTHAL, coefficients["psi"],
+                                       coefficients["v"], R_INNER, R_OUTER)
+    assert np.array_equal(psi, rebuilt_psi) and np.array_equal(v, rebuilt_v)
+
+
+def test_sample_covariance_matches_the_requested_one():
+    grid = small_grid()
+    requested = np.array([[2.0, 0.9], [0.9, 1.0]])
+    draws = np.array([random_mode_data(grid, (2,), AZIMUTHAL, 2, R_INNER, R_OUTER,
+                                       covariance=requested, seed=seed)[2]["psi"].ravel()
+                      for seed in range(4000)])
+    assert np.max(np.abs(np.cov(draws.T) - requested)) < 0.12
+    assert np.max(np.abs(np.mean(draws, axis=0))) < 0.08
+
+
+def test_covariance_is_validated():
+    grid = small_grid()
+    with pytest.raises(ValueError, match="covariance must have shape"):
+        random_mode_data(grid, ELLS, AZIMUTHAL, 4, R_INNER, R_OUTER, covariance=np.eye(5))
+    not_positive = np.array([[1.0, 2.0], [2.0, 1.0]])
+    with pytest.raises(ValueError):
+        random_mode_data(grid, (2,), AZIMUTHAL, 2, R_INNER, R_OUTER, covariance=not_positive)
+
+
+def test_default_draws_are_unchanged_by_the_covariance_option():
+    """Without covariance the seeded draws are those of the independent case."""
+    grid = small_grid()
+    _, _, coefficients = random_mode_data(grid, ELLS, AZIMUTHAL, 5, R_INNER, R_OUTER,
+                                          decay=3.0, seed=21)
+    generator = np.random.default_rng(21)
+    spectrum = np.exp(-np.arange(5) / 3.0)[None, :]
+    assert np.array_equal(coefficients["psi"], generator.standard_normal((3, 5)) * spectrum)
+    assert np.array_equal(coefficients["v"], generator.standard_normal((3, 5)) * spectrum)
