@@ -220,12 +220,17 @@ def mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer,
     v_coefficients = np.atleast_2d(v_coefficients)
     if psi_coefficients.shape[0] != len(ells) or v_coefficients.shape[0] != len(ells):
         raise ValueError("coefficient arrays need one row per l in ells")
+    lowest_ell = max(abs(m), abs(spin))
+    too_low = [ell for ell in ells if ell < lowest_ell]
+    if too_low:
+        raise ValueError(f"l={too_low} is below max(|m|, |spin|) = {lowest_ell}: there is no "
+                         f"spin {spin} harmonic with that l for m={m}")
     if grid.angular_mode == "spectral":
         if m != grid.m:
             raise ValueError(f"the spectral angular grid was built for m={grid.m}, got m={m}")
         missing = [ell for ell in ells if ell not in grid.ell]
         if missing:
-            raise ValueError(f"l={missing} not in the grid's angular basis "
+            raise ValueError(f"l={missing} is above the grid's angular basis "
                              f"(l = {int(grid.ell[0])}..{int(grid.ell[-1])}); increase Nmu")
     psi = np.zeros(grid.shape, dtype=complex)
     v = np.zeros(grid.shape, dtype=complex)
@@ -254,8 +259,8 @@ def _draw_with_covariance(generator, covariance, shape, v_amplitude):
                      f"and {shape[1]} radial terms, got {covariance.shape}")
 
 
-def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
-                     ell_amplitudes=None, v_amplitude=1.0, covariance=None,
+def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=None,
+                     ell_amplitudes=None, v_amplitude=None, covariance=None,
                      seed=None, spin=-2):
     """Random initial data: mode_data with real Gaussian coefficients of zero mean.
 
@@ -264,10 +269,11 @@ def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
         psi_coefficients[l, k] ~ N(0, 1) * s_l * exp(-k / decay),
         v_coefficients[l, k]   ~ N(0, 1) * s_l * exp(-k / decay) * v_amplitude,
 
-    k = 0 .. n_radial - 1. `decay` sets how fast the Chebyshev spectrum falls
-    off (larger: rougher data), `ell_amplitudes` the scale s_l of each l
-    (default 1; one value per l in ells), and `v_amplitude` the size of
-    v = d_t psi relative to psi (0 gives time-symmetric data). The highest
+    k = 0 .. n_radial - 1. `decay` (default 4) sets how fast the Chebyshev
+    spectrum falls off (larger: rougher data), `ell_amplitudes` the scale s_l
+    of each l (default 1; one value per l in ells), and `v_amplitude`
+    (default 1) the size of v = d_t psi relative to psi (0 gives
+    time-symmetric data). The highest
     degree n_radial - 1 fixes the finest radial scale, about
     (r_outer - r_inner) / n_radial, so choose n_radial for the grid spacing
     in the support.
@@ -282,9 +288,12 @@ def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
       shape (2N, 2N)  covariance of the joint vector
                       [psi_coefficients.ravel(), v_coefficients.ravel()],
                       which also sets the correlation between psi and v
-                      (v_amplitude is not used).
+                      (v_amplitude has no meaning here).
 
-    decay and ell_amplitudes are not used when covariance is given.
+    The covariance replaces decay and ell_amplitudes, so passing either of
+    them together with covariance raises ValueError, as does v_amplitude
+    with a (2N, 2N) covariance: an option that would silently do nothing
+    is refused.
 
     Returns
     -------
@@ -294,6 +303,17 @@ def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
     """
     generator = np.random.default_rng(seed)
     shape = (len(ells), n_radial)
+    if covariance is not None:
+        covariance = np.asarray(covariance, dtype=float)
+        unused = [name for name, value in (("decay", decay), ("ell_amplitudes", ell_amplitudes))
+                  if value is not None]
+        if v_amplitude is not None and covariance.shape[0] == 2 * shape[0] * shape[1]:
+            unused.append("v_amplitude")
+        if unused:
+            raise ValueError(f"{', '.join(unused)} cannot be combined with this covariance, "
+                             f"which already fixes the size of the coefficients")
+    decay = 4.0 if decay is None else decay
+    v_amplitude = 1.0 if v_amplitude is None else v_amplitude
     if covariance is None:
         ell_scale = np.ones(len(ells)) if ell_amplitudes is None else np.asarray(ell_amplitudes, float)
         if ell_scale.shape != (len(ells),):
@@ -304,7 +324,7 @@ def random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
         v_coefficients = generator.standard_normal(shape) * spectrum * v_amplitude
     else:
         psi_coefficients, v_coefficients = _draw_with_covariance(
-            generator, np.asarray(covariance, dtype=float), shape, v_amplitude)
+            generator, covariance, shape, v_amplitude)
     psi, v = mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer, spin)
     coefficients = dict(psi=psi_coefficients, v=v_coefficients, ells=tuple(ells), m=m,
                         r_inner=r_inner, r_outer=r_outer, spin=spin)

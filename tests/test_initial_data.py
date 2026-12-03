@@ -120,8 +120,12 @@ def test_spectral_grid_rejects_data_it_cannot_hold():
     """An l outside the grid's basis, or another m, would be stored as a
     different function, so mode_data refuses it."""
     grid = Grid(1.9, 60.0, Nmu=4, Nr=50, order=4, angular="spectral", m=AZIMUTHAL)   # l = 2..5
-    with pytest.raises(ValueError, match="angular basis"):
+    with pytest.raises(ValueError, match="above the grid's angular basis"):
         mode_data(grid, (7,), AZIMUTHAL, [[1.0]], [[0.0]], R_INNER, R_OUTER)
+    # an l below max(|m|, 2) is a different mistake: no Nmu would hold it
+    grid_m3 = Grid(1.9, 60.0, Nmu=2, Nr=50, order=4, angular="spectral", m=3)        # l = 3, 4
+    with pytest.raises(ValueError, match=r"below max\(\|m\|, \|spin\|\) = 3"):
+        mode_data(grid_m3, (2, 3), 3, [[1.0], [1.0]], [[0.0], [0.0]], R_INNER, R_OUTER)
     with pytest.raises(ValueError, match="built for m"):
         mode_data(grid, (3,), 1, [[1.0]], [[0.0]], R_INNER, R_OUTER)
     mode_data(grid, (2, 5), AZIMUTHAL, [[1.0], [1.0]], [[0.0], [0.0]], R_INNER, R_OUTER)
@@ -229,3 +233,74 @@ def test_default_draws_are_unchanged_by_the_covariance_option():
     spectrum = np.exp(-np.arange(5) / 3.0)[None, :]
     assert np.array_equal(coefficients["psi"], generator.standard_normal((3, 5)) * spectrum)
     assert np.array_equal(coefficients["v"], generator.standard_normal((3, 5)) * spectrum)
+
+
+def test_options_that_a_covariance_overrides_are_refused():
+    grid = small_grid()
+    n = len(ELLS) * 3
+    for option in (dict(decay=2.0), dict(ell_amplitudes=[1.0, 1.0, 1.0])):
+        with pytest.raises(ValueError, match="cannot be combined"):
+            random_mode_data(grid, ELLS, AZIMUTHAL, 3, R_INNER, R_OUTER, covariance=np.eye(n),
+                             **option)
+    with pytest.raises(ValueError, match="v_amplitude cannot be combined"):
+        random_mode_data(grid, ELLS, AZIMUTHAL, 3, R_INNER, R_OUTER, covariance=np.eye(2 * n),
+                         v_amplitude=0.5)
+    # with an (N, N) covariance v_amplitude still applies
+    _, _, half = random_mode_data(grid, ELLS, AZIMUTHAL, 3, R_INNER, R_OUTER, covariance=np.eye(n),
+                                  v_amplitude=0.5, seed=2)
+    _, _, unit = random_mode_data(grid, ELLS, AZIMUTHAL, 3, R_INNER, R_OUTER, covariance=np.eye(n),
+                                  seed=2)
+    assert np.allclose(half["v"], 0.5 * unit["v"])
+
+
+def load_script():
+    import importlib.util
+    import os
+    script = os.path.join(os.path.dirname(__file__), "..", "scripts", "random_initial_data.py")
+    spec = importlib.util.spec_from_file_location("random_initial_data", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SHORT_RUN = ["--rmax", "60", "--far_spacing", "1.0", "--t_final", "2", "--r_extract", "20",
+             "--backend", "numpy"]
+
+
+def test_script_saves_the_cfl_it_used_and_how_the_data_were_drawn(tmp_path):
+    module = load_script()
+    saved = np.load(module.main(["--ells", "2", "3", "--cfl", "0.2", "--decay", "6",
+                                 "--ell_amplitudes", "1", "2", "--v_amplitude", "0.5",
+                                 "--seed", "9", "--n_radial", "5",
+                                 "--stem", str(tmp_path / "run")] + SHORT_RUN))
+    assert float(saved["cfl"]) == 0.2
+    assert str(saved["data_from"]) == "random" and int(saved["seed"]) == 9
+    assert int(saved["n_radial"]) == 5 and float(saved["decay"]) == 6.0
+    assert list(saved["ell_amplitudes"]) == [1.0, 2.0] and float(saved["v_amplitude"]) == 0.5
+    assert str(saved["covariance_file"]) == ""
+    # defaults are saved as the values used
+    default = np.load(module.main(["--ells", "2", "--stem", str(tmp_path / "default")] + SHORT_RUN))
+    assert float(default["decay"]) == 4.0 and float(default["v_amplitude"]) == 1.0
+    assert list(default["ell_amplitudes"]) == [1.0] and float(default["cfl"]) == 0.4
+    # a joint covariance: decay, ell_amplitudes and v_amplitude do not apply
+    np.save(tmp_path / "joint.npy", np.eye(2 * 5))
+    joint = np.load(module.main(["--ells", "2", "--n_radial", "5", "--covariance",
+                                 str(tmp_path / "joint.npy"), "--stem", str(tmp_path / "joint")]
+                                + SHORT_RUN))
+    assert np.isnan(joint["decay"]) and np.isnan(joint["v_amplitude"])
+    assert str(joint["covariance_file"]).endswith("joint.npy")
+    # a repeat records where its data came from
+    repeat = np.load(module.main(["--coefficients", str(tmp_path / "run.npz"),
+                                  "--stem", str(tmp_path / "repeat")] + SHORT_RUN))
+    assert str(repeat["data_from"]).endswith("run.npz")
+
+
+def test_script_refuses_options_it_would_ignore(tmp_path, capsys):
+    module = load_script()
+    run = module.main(["--ells", "2", "--stem", str(tmp_path / "run")] + SHORT_RUN)
+    with pytest.raises(SystemExit):
+        module.main(["--coefficients", run, "--seed", "3"] + SHORT_RUN)
+    assert "would be ignored: --seed" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        module.main(["--r_inner", "1.5"] + SHORT_RUN)
+    assert "2M < r_inner < r_outer" in capsys.readouterr().err

@@ -158,7 +158,7 @@ python scripts/run_example.py
 # Random Chebyshev x harmonic initial data: evolve, save the waveform of each l
 python scripts/random_initial_data.py
 
-# Test suite (260 tests; the 92 in test_numba_backend.py need numba, and 46
+# Test suite (263 tests; the 92 in test_numba_backend.py need numba, and 46
 # of those also need a CUDA GPU; tests without them are skipped)
 pytest
 ```
@@ -172,8 +172,9 @@ fall-off. All of its outputs (`*.gif`, `*.npz`, `*_static.png`) are gitignored.
 `random_mode_data` (Chebyshev polynomials in $r$ under a smooth window, times
 ${}_{-2}Y_{\ell m}$ for each $\ell$), evolves them on Schwarzschild with the
 log-uniform map and the spectral angular grid, and writes `<stem>.npz` with the
-$\ell$-coefficient of $\psi$ at each extraction radius (`mode_l<l>_r<radius>`)
-and the coefficients of the data, so that a run can be repeated exactly:
+$\ell$-coefficient of $\psi$ at each extraction radius (`mode_l<l>_r<radius>`),
+the coefficients of the data, so that a run can be repeated exactly, and how they
+were drawn (seed, `decay`, amplitudes, covariance file):
 
 ```bash
 # l = 2, 3, 4 from seed 1; a few seconds with numba
@@ -431,7 +432,7 @@ tests/
   test_kerr.py           #  5 tests: Kerr QNM vs tables, spin trend, pole parity
   test_spectral_grid.py  # 23 tests: spectral grid, log-uniform map, detectors
   test_numba_backend.py  # 92 tests: numba/CUDA backends vs numpy
-  test_initial_data.py   # 17 tests: Chebyshev x harmonic initial data, covariance, script
+  test_initial_data.py   # 20 tests: Chebyshev x harmonic initial data, covariance, script
 ```
 
 ### `Grid` (`grid.py`)
@@ -541,16 +542,18 @@ will need.
   (all-zero $c^v$ gives time-symmetric data). On the spectral angular grid it
   raises if `m` is not the grid's or an $\ell$ is outside the grid's basis
   (`grid.ell`), since the grid would then hold a different function.
-- `random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=4.0,
-  ell_amplitudes=None, v_amplitude=1.0, covariance=None, seed=None)` —
+- `random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=None,
+  ell_amplitudes=None, v_amplitude=None, covariance=None, seed=None)` —
   `mode_data` with real Gaussian coefficients of zero mean. By default they are
-  independent, $c^\psi_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$ and
-  $c^v_{\ell k}$ the same times `v_amplitude` (0 for time-symmetric data).
+  independent, $c^\psi_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$ (`decay`
+  defaults to 4) and $c^v_{\ell k}$ the same times `v_amplitude` (default 1; 0 for
+  time-symmetric data).
   `covariance` draws them from a multivariate Gaussian instead: an $N\times N$
   matrix ($N$ = `len(ells) * n_radial`, index $\ell_{\rm index}\,n_{\rm radial}+k$)
   is used for $\psi$ and $v$ independently, a $2N\times 2N$ matrix is the
   covariance of the joint vector $[c^\psi, c^v]$ and so also correlates $\psi$
-  with $v$. Returns `(psi, v, coefficients)`, where `coefficients` holds
+  with $v$. Options the covariance would override (`decay`, `ell_amplitudes`, and
+  `v_amplitude` with a joint covariance) raise if given with it. Returns `(psi, v, coefficients)`, where `coefficients` holds
   everything needed to call `mode_data` again. Keep `r_inner` outside the horizon.
 
 ### Diagnostics (`diagnostics.py`)
@@ -573,7 +576,7 @@ will need.
 
 ## Validation
 
-The solver is tested at every layer (260 tests total; run with `pytest`):
+The solver is tested at every layer (263 tests total; run with `pytest`):
 
 | Layer | File | What it checks |
 |---|---|---|
