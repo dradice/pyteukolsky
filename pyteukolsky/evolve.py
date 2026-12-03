@@ -68,8 +68,9 @@ class SnapshotWriter:
 
     Two files are produced by close():
       <path>_psi.npy   -- disk-backed array, shape (n_snap, n_mu, n_r)
-      <path>_meta.npz  -- times_snap, r_grid, mu_grid, n_snap, and any
-                           provenance passed to close()
+      <path>_meta.npz  -- times_snap, r_grid, mu_grid, n_snap, mu_weights
+                           (spectral angular grid only; pass to project_swsh),
+                           and any provenance passed to close()
     plus, if save_v=True, a third with the same shape/dtype as _psi.npy:
       <path>_v.npy     -- v = d_t psi at the same times (the solver's own
                            second state variable, not a finite difference)
@@ -155,6 +156,8 @@ class SnapshotWriter:
             n_snap=np.array(self._i),
             psi_path=os.path.basename(self._psi_path),
         )
+        if g.angular_mode == "spectral":      # no angular ghost rows there
+            meta["mu_weights"] = g.mu_weights
         if self._v_path is not None:
             meta["v_path"] = os.path.basename(self._v_path)
         if provenance:
@@ -384,9 +387,11 @@ class Evolution:
         this (not repeated step()) between outputs."""
         if n_steps < 0:
             raise ValueError(f"n_steps must be >= 0, got {n_steps}")
+        self._last_dt = dt                     # for provenance(), as in evolve()
         if getattr(self.rhs_obj, "backend", "numpy") != "cuda":
             for _ in range(n_steps):
                 self.step(dt)
+            self._last_t_final = self.t
             return
         from numba import cuda
         cuda_rhs = self.rhs_obj._cuda
@@ -396,6 +401,7 @@ class Evolution:
         self.psi = device_psi.copy_to_host()
         self.v = device_v.copy_to_host()
         self.t += n_steps * dt
+        self._last_t_final = self.t
 
     def _step_numba(self, dt):
         """RK4 with preallocated buffers and the fused numba RHS."""
@@ -450,6 +456,10 @@ class Evolution:
         on_step : callable or None
             If given, called with no arguments after every completed RK4
             step.  Intended for progress reporting (e.g. a tqdm update).
+            With backend="cuda" and no on_step, the steps between two
+            recordings (or snapshots) are taken on the GPU in one advance()
+            call; with on_step they are taken one at a time, which copies
+            the state to and from the GPU at every step.
         snapshot_writer : SnapshotWriter or None
             If given (and snapshot_every is not None), each snapshot is
             streamed straight to disk via writer.write(t, psi) instead of
@@ -479,11 +489,27 @@ class Evolution:
         w_lists = {r: [] for r, *_ in self._detectors}
         wv_lists = {r: [] for r, *_ in self._detectors}
 
+        # On CUDA, step on the device in blocks that end at the next recording
+        # or snapshot step, so the state is copied to and from the GPU once per
+        # block rather than once per step. on_step needs the state after every
+        # step, so a run with on_step takes single steps.
+        step_in_blocks = (getattr(self.rhs_obj, "backend", "numpy") == "cuda"
+                          and on_step is None)
+
         step_count = 0
         while self.t < t_final - 1e-12 * dt:
-            dt_this = min(dt, t_final - self.t)
-            self.step(dt_this)
-            step_count += 1
+            n_steps = 1
+            if step_in_blocks:
+                full_steps_left = int((t_final - self.t) / dt + 1e-9)
+                n_steps = min(full_steps_left, record_every - step_count % record_every)
+                if snapshot_every is not None:
+                    n_steps = min(n_steps, snapshot_every - step_count % snapshot_every)
+                n_steps = max(n_steps, 1)
+            if n_steps > 1:
+                self.advance(n_steps, dt)
+            else:
+                self.step(min(dt, t_final - self.t))
+            step_count += n_steps
 
             if step_count % record_every == 0:
                 t_list.append(self.t)

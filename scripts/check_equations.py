@@ -29,6 +29,19 @@ Two checks:
     whose radial part zeta^4 psi_4^Kin = Delta^2 psi_m ~ r^3, matching the
     standard s=-2 outgoing Teukolsky peeling r^{-1-2s_spin} = r^3.
     (Implemented as pyteukolsky.diagnostics.psi4_kinnersley.)
+
+  CHECK 5 (spectral angular grid: eigenvalues of the angular operator):
+    pyteukolsky.equation.TeukolskyRHS sets, on the spectral grid,
+        d/dmu[(1-mu^2) d/dmu] - V   acting on _{-2}Y_lm  =  -(l-2)(l+3) _{-2}Y_lm,
+    with V = (2 mu - m)^2/(1-mu^2) - 2. Checked exactly for l = 2..8 and every
+    m, with _{-2}Y_lm written as in pyteukolsky.initialdata.swsh (Wigner d through
+    a Jacobi polynomial; the normalisation does not enter).
+
+  CHECK 6 (log-uniform radial map):
+    pyteukolsky.grid with rmap="loguniform" uses x = ln(r/M) + r/r_t and
+        drdx = r r_t/(r + r_t),   d2rdx2 = drdx r_t^2/(r + r_t)^2,
+    and Grid.drr computes d^2f/dr^2 = (f_xx - (d2rdx2/drdx) f_x)/drdx^2.
+    Both are checked against the chain rule.
 """
 import sympy as sp
 
@@ -226,3 +239,72 @@ print(f"  zeta^4 psi_4^Kin = Delta^2 psi_m ~ r^{re_kin}   "
       f"(standard s=-2 outgoing r^{{-1-2s}} = r^{peel_expect})")
 print("  ->", "OK -> psi_4^Kin ~ 1/r (peels)" if re_kin == peel_expect
       else "MISMATCH")
+
+
+# ======================================================================
+# CHECK 5 : spectral angular grid, eigenvalues of d/dmu[(1-mu^2) d/dmu] - V
+# ======================================================================
+print()
+print("#"*70)
+print("CHECK 5 : d/dmu[(1-mu^2) d/dmu] - V on _{-2}Y_lm gives -(l-2)(l+3) _{-2}Y_lm")
+print("#"*70)
+
+
+def swsh_profile(ell, m_int, spin=-2):
+    """_{spin}Y_lm(mu) up to normalisation, as in initialdata.swsh."""
+    m_prime = -spin
+    k = min(ell + m_int, ell - m_int, ell + m_prime, ell - m_prime)
+    alpha = abs(m_int - m_prime)
+    beta = 2*ell - 2*k - alpha
+    half_sin = sp.sqrt((1 - mu)/2)
+    half_cos = sp.sqrt((1 + mu)/2)
+    return half_sin**alpha * half_cos**beta * sp.jacobi(k, alpha, beta, mu)
+
+
+eigen_failures = []
+for ell in range(2, 9):
+    for m_int in range(-ell, ell + 1):
+        Y = swsh_profile(ell, m_int)
+        V_m = V_mu.subs(m, m_int)
+        lhs = sp.diff((1 - mu**2)*sp.diff(Y, mu), mu) - V_m*Y
+        residual = sp.simplify(sp.expand(lhs + (ell - 2)*(ell + 3)*Y) / Y)
+        if residual != 0:
+            eigen_failures.append((ell, m_int, residual))
+print("\n--- 5a: l = 2..8, every m ---")
+print("  ->", "OK" if not eigen_failures else f"MISMATCH {eigen_failures}")
+
+# ======================================================================
+# CHECK 6 : log-uniform radial map
+# ======================================================================
+print()
+print("#"*70)
+print("CHECK 6 : rmap='loguniform', x = ln(r/M) + r/r_t")
+print("#"*70)
+
+r_map, M_map, r_t = sp.symbols('r M r_t', positive=True)
+x_of_r = sp.log(r_map/M_map) + r_map/r_t
+drdx_chain = 1/sp.diff(x_of_r, r_map)                  # dr/dx = 1/(dx/dr)
+d2rdx2_chain = sp.diff(drdx_chain, r_map)*drdx_chain    # d/dx = drdx d/dr
+drdx_code = r_map*r_t/(r_map + r_t)
+d2rdx2_code = drdx_code*r_t**2/(r_map + r_t)**2
+res_drdx = sp.simplify(drdx_chain - drdx_code)
+res_d2rdx2 = sp.simplify(d2rdx2_chain - d2rdx2_code)
+print("\n--- 6a: drdx = r r_t/(r + r_t) ---")
+print("  residual =", res_drdx, " ->", "OK" if res_drdx == 0 else "MISMATCH")
+print("\n--- 6b: d2rdx2 = drdx r_t^2/(r + r_t)^2 ---")
+print("  residual =", res_d2rdx2, " ->", "OK" if res_d2rdx2 == 0 else "MISMATCH")
+
+# Grid.drr: f(r(x)); f_x = drdx f_r and f_xx = d2rdx2 f_r + drdx^2 f_rr, so
+# f_rr = (f_xx - (d2rdx2/drdx) f_x)/drdx^2.
+x_sym = sp.Symbol('x')
+r_of_x = sp.Function('r_of_x')(x_sym)
+f = sp.Function('f')
+f_x = sp.diff(f(r_of_x), x_sym)
+f_xx = sp.diff(f(r_of_x), x_sym, 2)
+drdx_x = sp.diff(r_of_x, x_sym)
+d2rdx2_x = sp.diff(r_of_x, x_sym, 2)
+f_rr_code = (f_xx - (d2rdx2_x/drdx_x)*f_x)/drdx_x**2
+f_rr_true = sp.Subs(sp.diff(f(r_map), r_map, 2), r_map, r_of_x).doit()
+res_drr = sp.simplify(f_rr_code - f_rr_true)
+print("\n--- 6c: Grid.drr, f_rr = (f_xx - (d2rdx2/drdx) f_x)/drdx^2 ---")
+print("  residual =", res_drr, " ->", "OK" if res_drr == 0 else "MISMATCH")

@@ -247,3 +247,39 @@ def test_cfl_ignores_filter_that_damps_nothing():
     plain = Evolution(TeukolskyRHS(grid, 1.0, 0.0, 2)).cfl_dt()
     filtered = Evolution(TeukolskyRHS(grid, 1.0, 0.0, 2, angular_filter=1e8)).cfl_dt()
     assert filtered == plain
+
+
+def test_project_swsh_without_weights_rejects_nonuniform_mu():
+    """The midpoint rule needs a uniform mu grid; on the spectral grid the
+    caller must pass grid.mu_weights."""
+    grid = Grid(1.9, 50.0, Nmu=8, Nr=10, angular="spectral", m=2)
+    mu = grid.mu_interior
+    harmonic = swsh(-2, 2, 2, mu)
+    with pytest.raises(ValueError, match="mu_weights"):
+        project_swsh(harmonic, mu, harmonic)
+    assert project_swsh(harmonic, mu, harmonic, grid.mu_weights) == pytest.approx(1 / (2 * np.pi))
+
+
+def test_snapshot_metadata_has_spectral_weights(tmp_path):
+    """SnapshotWriter saves mu_weights on the spectral grid, so the snapshots
+    can be projected onto the harmonics from the files alone."""
+    from pyteukolsky.evolve import SnapshotWriter
+    m = 2
+    grid = Grid(1.9, 50.0, Nmu=8, Nr=40, angular="spectral", m=m)
+    evo = Evolution(TeukolskyRHS(grid, 1.0, 0.0, m))
+    psi = gaussian_pulse(grid, 8.0, 1.0, ell=3, m=m)
+    evo.set_state(psi, np.zeros_like(psi))
+    writer = SnapshotWriter(str(tmp_path / "snap"), grid, 1, dtype=np.complex128)
+    writer.write(0.0, evo.psi)
+    writer.close()
+    meta = np.load(tmp_path / "snap_meta.npz")
+    snapshot = np.load(tmp_path / "snap_psi.npy")[0]
+    assert np.array_equal(meta["mu_weights"], grid.mu_weights)
+    l3_profile = project_swsh(snapshot.T, meta["mu_grid"], swsh(-2, 3, m, meta["mu_grid"]),
+                              meta["mu_weights"])
+    expected = project_swsh(psi[grid.interior].T, grid.mu_interior,
+                            swsh(-2, 3, m, grid.mu_interior), grid.mu_weights)
+    assert np.max(np.abs(l3_profile - expected)) <= 1e-12 * np.max(np.abs(expected))
+    l2_profile = project_swsh(snapshot.T, meta["mu_grid"], swsh(-2, 2, m, meta["mu_grid"]),
+                              meta["mu_weights"])
+    assert np.max(np.abs(l2_profile)) <= 1e-12 * np.max(np.abs(expected))

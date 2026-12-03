@@ -122,3 +122,49 @@ def test_advance_rejects_negative_step_count(backend):
     with pytest.raises(ValueError, match="n_steps"):
         evo.advance(-1, 0.1)
     assert evo.t == 0.0
+
+
+@pytest.mark.skipif(not _cuda_available(), reason="no CUDA device")
+@pytest.mark.parametrize("record_every,snapshot_every", [(1, None), (7, None), (5, 3)])
+def test_cuda_evolve_in_blocks_matches_single_steps(record_every, snapshot_every):
+    """evolve() on CUDA steps on the device between recordings; the waveforms,
+    snapshots and final state agree with single steps (on_step given)."""
+    m = 2
+    results = []
+    for on_step in (None, lambda: None):
+        grid, rhs = _make_grid_and_rhs(4, "spectral", "loguniform", 0.6, m, "cuda",
+                                       one_sided=True, dissipation=0.1, angular_filter=0.2)
+        evo = Evolution(rhs)
+        evo.set_state(gaussian_pulse(grid, r0=8.0, sigma_r=2.0, ell=2, m=m),
+                      np.zeros(grid.shape, dtype=complex))
+        evo.add_detector(30.0, npoints=6)
+        dt = evo.cfl_dt(0.4)
+        evo.evolve(40.5 * dt, dt=dt, record_every=record_every,
+                   snapshot_every=snapshot_every, on_step=on_step)
+        results.append((evo.times, evo.waveforms[30.0], evo.waveforms_v[30.0],
+                        [psi for _, psi in evo.snapshots], evo.psi, evo.t))
+    (times, waveform, waveform_v, snapshots, psi, t), (times_1, waveform_1, waveform_v_1,
+                                                    snapshots_1, psi_1, t_1) = results
+    assert np.allclose(times, times_1, rtol=0, atol=1e-12)
+    assert abs(t - t_1) < 1e-12
+    scale = np.max(np.abs(psi_1))
+    assert np.max(np.abs(psi - psi_1)) <= 1e-12 * scale
+    assert np.max(np.abs(waveform - waveform_1)) <= 1e-12 * scale
+    assert np.max(np.abs(waveform_v - waveform_v_1)) <= 1e-12 * np.max(np.abs(waveform_v_1))
+    assert len(snapshots) == len(snapshots_1)
+    for snapshot, snapshot_1 in zip(snapshots, snapshots_1):
+        assert np.max(np.abs(snapshot - snapshot_1)) <= 1e-12 * scale
+
+
+@pytest.mark.parametrize("backend", ["numpy"] + BACKENDS)
+def test_advance_records_dt_and_time_for_provenance(backend):
+    grid, rhs = _make_grid_and_rhs(4, "spectral", "loguniform", 0.0, 2, backend,
+                                   one_sided=True, dissipation=0.0, angular_filter=0.0)
+    evo = Evolution(rhs)
+    evo.set_state(gaussian_pulse(grid, r0=8.0, sigma_r=2.0, ell=2, m=2),
+                  np.zeros(grid.shape, dtype=complex))
+    dt = evo.cfl_dt(0.4)
+    evo.advance(3, dt)
+    record = evo.provenance()
+    assert record["dt"] == dt
+    assert record["t_final"] == pytest.approx(3 * dt)

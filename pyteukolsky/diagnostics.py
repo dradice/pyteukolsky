@@ -81,7 +81,11 @@ def project_swsh(psi_mu, mu, swsh_profile, weights=None):
     """
     if weights is not None:
         return np.sum(psi_mu * np.conj(swsh_profile) * weights, axis=-1)
+    mu = np.asarray(mu)
     dmu = mu[1] - mu[0]
+    if not np.allclose(np.diff(mu), dmu):
+        raise ValueError("mu is not uniformly spaced (spectral angular grid?): "
+                         "pass weights=grid.mu_weights")
     return np.sum(psi_mu * np.conj(swsh_profile), axis=-1) * dmu
 
 
