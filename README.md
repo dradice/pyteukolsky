@@ -632,8 +632,8 @@ $C_n R_{\rm up}(\omega_n, r) e^{-i\omega_n t}$ (`outgoing_solution` gives $R_{\r
 the waveform $r\psi$ at large $r$ contains $C_n e^{-i\omega_n u}$, with the retarded time
 $u = t - r - 4M\ln(r/2M)$ ($t$ the ingoing Kerr-Schild time of the solver); this definition of
 $u$ fixes the phase of $C_n$. The derivation, the
-numerical method and the checks are in `docs/qnm_excitation.tex` (the PDF alongside is built
-from it with `latexmk -pdf` in `docs/`; rebuild it when the `.tex` changes);
+numerical method and the checks are in `docs/qnm_excitation.tex` (build the PDF with
+`latexmk -pdf qnm_excitation` in `docs/`; it is not kept in the repository);
 `tests/test_excitation.py` compares $C_0$ with fits to evolutions.
 
 For the data of `mode_data` there is a shorter way:
