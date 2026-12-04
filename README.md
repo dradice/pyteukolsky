@@ -149,7 +149,7 @@ projection exact on the spectral grid.
 
 ```bash
 # Symbolic equation check (source of truth): CHECK 1-2 report "IDENTICAL",
-# CHECK 3-6 report "OK"
+# CHECK 3-7 report "OK"
 python scripts/check_equations.py
 
 # End-to-end demo: ringdown of a Gaussian pulse, with figures and animations
@@ -158,7 +158,10 @@ python scripts/run_example.py
 # Random Chebyshev x harmonic initial data: evolve, save the waveform of each l
 python scripts/random_initial_data.py
 
-# Test suite (263 tests; the 92 in test_numba_backend.py need numba, and 46
+# QNM content of that run predicted from its initial data, compared with the waveform
+python scripts/qnm_excitation.py random_data.npz
+
+# Test suite (298 tests; the 92 in test_numba_backend.py need numba, and 46
 # of those also need a CUDA GPU; tests without them are skipped)
 pytest
 ```
@@ -226,6 +229,43 @@ evo = Evolution(TeukolskyRHS(grid, 1.0, 0.0, 2, dissipation=0.1, one_sided_horiz
 evo.set_state(psi, v)
 evo.add_detector(30.0, npoints=6)
 evo.evolve(150.0, cfl=0.4)
+```
+
+`scripts/qnm_excitation.py` takes the `.npz` of such a run and, from the
+coefficients of the initial data alone, computes the excitation coefficient
+$C_n$ of each quasinormal mode (see "QNM excitation coefficients" below). It
+prints $\omega_n$, $|C_n|$ and $\arg C_n$ for each $\ell$, then compares the
+predicted $n=0$ amplitude at each extraction radius with a fit to the evolved
+waveform:
+
+```bash
+python scripts/random_initial_data.py --t_final 200
+python scripts/qnm_excitation.py random_data.npz
+#   l=2 n=0  omega = 0.373672 -0.088962i   |C_n| = 3.260503e+04   arg C_n = +2.6426
+#   ...
+#   r = 30 M  l=2  t = 90 M  predicted = 1.462318e+01  fitted = 1.462568e+01  relative difference = 2.1e-04
+
+# fundamental and first overtone only, later fit start
+python scripts/qnm_excitation.py random_data.npz --n_overtones 2 --fit_start 130
+```
+
+The same in Python, with the coefficients returned by `random_mode_data`:
+
+```python
+from pyteukolsky import mode_data_excitation, ringdown_signal, qnm_frequency
+
+psi, v, c = random_mode_data(grid, (2, 3, 4), 2, n_radial=12, r_inner=3.0, r_outer=20.0, seed=1)
+result = mode_data_excitation(c["ells"], c["psi"], c["v"], c["r_inner"], c["r_outer"],
+                              n_overtones=3)
+result["frequencies"][0, 0]       # omega of l = 2, n = 0 (also qnm_frequency(2, 0))
+result["coefficients"][0, 0]      # its excitation coefficient C_0
+
+# predicted QNM part of the l = 2 coefficient of psi at r = 30 M (outside the data),
+# and of r psi at infinity against retarded_times = t - r - 4 ln(r/2)
+at_30 = ringdown_signal(times, 2, result["frequencies"][0], result["coefficients"][0],
+                        result["mirror_coefficients"][0], radius=30.0, r_outer=c["r_outer"])
+at_infinity = ringdown_signal(retarded_times, 2, result["frequencies"][0],
+                              result["coefficients"][0], result["mirror_coefficients"][0])
 ```
 
 ## Numerical method
@@ -422,6 +462,7 @@ scripts/
   run_example.py     # end-to-end demo: ringdown of a Gaussian pulse
   single_mode.py     # single-eigenmode (l=m=2) Schwarzschild ringdown and fit
   random_initial_data.py  # random Chebyshev x harmonic data: evolve and save each l
+  qnm_excitation.py      # QNM coefficients of such a run, compared with its waveform
   plot_waveforms.py  # plot r psi_4 (or strain) from a saved waveform .npz
   stability_excision_test.py  # long runs: centered vs one-sided horizon stencils
 tests/
@@ -433,6 +474,7 @@ tests/
   test_spectral_grid.py  # 23 tests: spectral grid, log-uniform map, detectors
   test_numba_backend.py  # 92 tests: numba/CUDA backends vs numpy
   test_initial_data.py   # 20 tests: Chebyshev x harmonic initial data, covariance, script
+  test_excitation.py     # 35 tests: QNM excitation coefficients against evolutions
 ```
 
 ### `Grid` (`grid.py`)
@@ -574,9 +616,47 @@ will need.
   (Kerr) it does linear regression on $\log|\psi|$ and the unwrapped phase.
   Returns $(\omega_R>0,\ \omega_I<0)$.
 
+### QNM excitation coefficients (`excitation.py`)
+
+For $a=0$ and one $\ell$, `excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0)`
+returns the complex amplitude $C_n$ with which the QNM of frequency $\omega_n$ appears in the
+evolution of the initial data $(\psi_0, v_0)$ (their $\ell$-coefficients on `r_grid`, which
+must cover the whole support, inner and outer edge, and lie outside $r=2$: a grid that stops
+inside the support raises; `dpsi0_dr=None` takes the derivative by
+finite differences). `omega_n` only has to be within $10^{-3}$ of the QNM frequency: the
+zero of $pW$ near it is located and used, and a frequency that is not near a zero raises. It is the residue of the radial Green's function,
+$C_n = i I(\omega_n)/(pW)'(\omega_n)$, with $I$ the overlap of the Laplace-transform source
+with the solution regular at the horizon and $pW$ the scaled Wronskian of that solution and
+the outgoing one. At a radius $r$ outside the support the field contains
+$C_n R_{\rm up}(\omega_n, r) e^{-i\omega_n t}$ (`outgoing_solution` gives $R_{\rm up}$), and
+the waveform $r\psi$ at large $r$ contains $C_n e^{-i\omega_n u}$, with the retarded time
+$u = t - r - 4M\ln(r/2M)$ ($t$ the ingoing Kerr-Schild time of the solver); this definition of
+$u$ fixes the phase of $C_n$. The derivation, the
+numerical method and the checks are in `docs/qnm_excitation.tex` (build the PDF with
+`latexmk -pdf qnm_excitation` in `docs/`; it is not kept in the repository);
+`tests/test_excitation.py` compares $C_0$ with fits to evolutions.
+
+For the data of `mode_data` there is a shorter way:
+- `mode_data_excitation(ells, psi_coefficients, v_coefficients, r_inner, r_outer,
+  n_overtones=3)` takes the same coefficient arrays as `mode_data` and returns
+  the frequencies, the coefficients $C_n$ and the coefficients of the mirror
+  modes $e^{+i\bar\omega_n t}$ for every $\ell$ and $n < $ `n_overtones`. Each
+  $(\ell, n)$ takes about 3 s (16 evaluations of $pW$ on a circle around
+  $\omega_n$, cached for later calls with the same frequency), so 3 $\ell$ with
+  3 overtones take about half a minute.
+- `ringdown_signal(times, ell, frequencies, coefficients, mirror_coefficients,
+  radius=None, r_outer=None)` is the predicted QNM part of the $\ell$-coefficient
+  of $\psi$ at a radius outside the support (inside it the sum is not the field;
+  with `r_outer` given such a radius raises), or of $r\psi$ at infinity against
+  the retarded time $u = t - r - 4M\ln(r/2M)$.
+- `qnm_frequency(ell, n)` gives $\omega_n$ from a built-in table ($\ell=2..8$,
+  $n=0..5$), and otherwise from the optional `qnm` package
+  (`pip install "pyteukolsky[qnm]"`). `find_qnm_frequency(ell, guess)` finds a
+  zero of $pW$ near a guess with this module alone.
+
 ## Validation
 
-The solver is tested at every layer (263 tests total; run with `pytest`):
+The solver is tested at every layer (298 tests total; run with `pytest`):
 
 | Layer | File | What it checks |
 |---|---|---|
@@ -588,6 +668,7 @@ The solver is tested at every layer (263 tests total; run with `pytest`):
 | Spectral grid, log-uniform map | `test_spectral_grid.py` | exact $\ell$ projections and angular eigenvalues, map derivatives, Lagrange detectors, $a=0$ QNM |
 | Backends | `test_numba_backend.py` | numba and CUDA match numpy to round-off (skipped without numba or a GPU) |
 | Initial data | `test_initial_data.py` | Chebyshev × harmonic data: derivative, exact $\ell$ projection, rejected inputs, covariance of the random coefficients, the script |
+| QNM excitation | `test_excitation.py` | radial solutions, Wronskian zeros at the QNM frequencies, the $n=0$ coefficient against fits to evolutions, the functions for `mode_data` and the script |
 
 **Schwarzschild $\ell=m=2$.** Extracted $M\omega = 0.3717 - 0.0904\,i$ vs. the
 known $0.3737 - 0.0890\,i$ (<2% error at $N_r=100$, $N_\mu=16$); the $N_r$

@@ -24,3 +24,11 @@ dist/
 
 # SnapshotWriter streamed snapshots (Evolution.evolve(snapshot_writer=...))
 *.npy
+
+# LaTeX build files (docs/)
+docs/*.aux
+docs/*.log
+docs/*.out
+docs/*.bbl
+docs/*.blg
+docs/*.pdf
