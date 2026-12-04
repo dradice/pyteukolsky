@@ -53,6 +53,7 @@ In Python, from the coefficients returned by random_mode_data:
                              result["mirror_coefficients"][0], radius=30.0)
 """
 import argparse
+import os
 
 import numpy as np
 
@@ -128,9 +129,9 @@ def main(argv=None):
             output[f"fitted_l{ell}_r{radius:g}"] = fitted[0]
             output[f"signal_l{ell}_r{radius:g}"] = ringdown_signal(
                 times, ell, frequencies, result["coefficients"][row],
-                result["mirror_coefficients"][row], radius=radius)
+                result["mirror_coefficients"][row], radius=radius, r_outer=r_outer)
 
-    stem = args.stem or args.run[:-4] + "_excitation"
+    stem = args.stem or os.path.splitext(args.run)[0] + "_excitation"
     np.savez(stem + ".npz", times=times, **output)
     print(f"saved  : {stem}.npz")
     return stem + ".npz"

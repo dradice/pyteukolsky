@@ -169,8 +169,8 @@ CHECK 3: the angular sector reduces to the rational-in-`mu` Legendre form.
 CHECK 4: `psi_4` from `psi_m` (`psi4_kinnersley`) peels as `1/r`. CHECK 5: the
 angular operator has eigenvalue `-(l-2)(l+3)` on `_{-2}Y_lm` (spectral grid).
 CHECK 6: the log-uniform map's `drdx`, `d2rdx2` and the `drr` chain rule.
-CHECK 7: the Laplace-transformed equation, its source and weight, and the
-horizon series used by `excitation.py`.
+CHECK 7: the a = 0 coefficients of `excitation.py` derived from MODE, the
+Laplace-transformed equation, its source and weight, and the horizon series.
 
 ## Working with QNM runs (gotcha)
 

@@ -260,9 +260,10 @@ result = mode_data_excitation(c["ells"], c["psi"], c["v"], c["r_inner"], c["r_ou
 result["frequencies"][0, 0]       # omega of l = 2, n = 0 (also qnm_frequency(2, 0))
 result["coefficients"][0, 0]      # its excitation coefficient C_0
 
-# predicted QNM part of the l = 2 coefficient of psi at r = 30 M, and of r psi at infinity
+# predicted QNM part of the l = 2 coefficient of psi at r = 30 M (outside the data),
+# and of r psi at infinity against retarded_times = t - r - 4 ln(r/2)
 at_30 = ringdown_signal(times, 2, result["frequencies"][0], result["coefficients"][0],
-                        result["mirror_coefficients"][0], radius=30.0)
+                        result["mirror_coefficients"][0], radius=30.0, r_outer=c["r_outer"])
 at_infinity = ringdown_signal(retarded_times, 2, result["frequencies"][0],
                               result["coefficients"][0], result["mirror_coefficients"][0])
 ```
@@ -620,25 +621,34 @@ will need.
 For $a=0$ and one $\ell$, `excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0)`
 returns the complex amplitude $C_n$ with which the QNM of frequency $\omega_n$ appears in the
 evolution of the initial data $(\psi_0, v_0)$ (their $\ell$-coefficients on `r_grid`, which
-must cover the support and lie outside $r=2$; `dpsi0_dr=None` takes the derivative by
+must cover the whole support, inner and outer edge, and lie outside $r=2$: a grid that stops
+inside the support raises; `dpsi0_dr=None` takes the derivative by
 finite differences). `omega_n` only has to be within $10^{-3}$ of the QNM frequency: the
 zero of $pW$ near it is located and used, and a frequency that is not near a zero raises. It is the residue of the radial Green's function,
-$C_n = i\,I(\omega_n)/(pW)'(\omega_n)$, with $I$ the overlap of the Laplace-transform source
+$C_n = i I(\omega_n)/(pW)'(\omega_n)$, with $I$ the overlap of the Laplace-transform source
 with the solution regular at the horizon and $pW$ the scaled Wronskian of that solution and
 the outgoing one. At a radius $r$ outside the support the field contains
-$C_n R_{\rm up}(\omega_n, r)\,e^{-i\omega_n t}$ (`outgoing_solution` gives $R_{\rm up}$), and
-the waveform $r\psi$ at large $r$ contains $C_n e^{-i\omega_n u}$. The derivation, the
-numerical method and the checks are in `docs/qnm_excitation.tex` (PDF alongside);
+$C_n R_{\rm up}(\omega_n, r) e^{-i\omega_n t}$ (`outgoing_solution` gives $R_{\rm up}$), and
+the waveform $r\psi$ at large $r$ contains $C_n e^{-i\omega_n u}$, with the retarded time
+$u = t - r - 4M\ln(r/2M)$ ($t$ the ingoing Kerr-Schild time of the solver); this definition of
+$u$ fixes the phase of $C_n$. The derivation, the
+numerical method and the checks are in `docs/qnm_excitation.tex` (the PDF alongside is built
+from it with `latexmk -pdf` in `docs/`; rebuild it when the `.tex` changes);
 `tests/test_excitation.py` compares $C_0$ with fits to evolutions.
 
 For the data of `mode_data` there is a shorter way:
 - `mode_data_excitation(ells, psi_coefficients, v_coefficients, r_inner, r_outer,
   n_overtones=3)` takes the same coefficient arrays as `mode_data` and returns
   the frequencies, the coefficients $C_n$ and the coefficients of the mirror
-  modes $e^{+i\bar\omega_n t}$ for every $\ell$ and $n < $ `n_overtones`.
+  modes $e^{+i\bar\omega_n t}$ for every $\ell$ and $n < $ `n_overtones`. Each
+  $(\ell, n)$ takes about 3 s (16 evaluations of $pW$ on a circle around
+  $\omega_n$, cached for later calls with the same frequency), so 3 $\ell$ with
+  3 overtones take about half a minute.
 - `ringdown_signal(times, ell, frequencies, coefficients, mirror_coefficients,
-  radius=None)` is the predicted QNM part of the $\ell$-coefficient of $\psi$ at a
-  radius outside the support, or of $r\psi$ at infinity against retarded time.
+  radius=None, r_outer=None)` is the predicted QNM part of the $\ell$-coefficient
+  of $\psi$ at a radius outside the support (inside it the sum is not the field;
+  with `r_outer` given such a radius raises), or of $r\psi$ at infinity against
+  the retarded time $u = t - r - 4M\ln(r/2M)$.
 - `qnm_frequency(ell, n)` gives $\omega_n$ from a built-in table ($\ell=2..8$,
   $n=0..5$), and otherwise from the optional `qnm` package
   (`pip install "pyteukolsky[qnm]"`). `find_qnm_frequency(ell, guess)` finds a

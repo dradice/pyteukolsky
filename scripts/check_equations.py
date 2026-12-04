@@ -332,8 +332,29 @@ print("#"*70)
 rx, w, tt = sp.symbols('r omega t')
 ell_s = sp.Symbol('l')
 lam_s = (ell_s - 2)*(ell_s + 3)
-A_s, B_s = rx**2 + 2*rx, 4*rx
-Cv_s, Cr_s, D_s = 4*rx + 6, 6*rx - 6, rx**2 - 2*rx
+
+# The coefficients are taken from MODE (the equation the solver evolves) at
+# a = 0, M = 1, so this check fails if the solver's equation changes:
+#     A f_tt - B f_tr - C_v f_t - Delta f_rr - C_r f_r + (angular part) = 0.
+# By CHECK 3 and 5 the angular part of MODE acting on _{-2}Y_lm gives
+# lam = (l-2)(l+3) times it.
+field = sp.Function('f')(t, r, th)
+mode_a0 = sp.expand(MODE(field).subs({a: 0, M: 1}))
+of = lambda *variables: sp.simplify(mode_a0.coeff(sp.diff(field, *variables))).subs(r, rx)
+A_s, B_s, Cv_s = of((t, 2)), -of(t, r), -of(t)
+D_s, Cr_s = -of((r, 2)), -of(r)
+radial_part = (A_s.subs(rx, r)*sp.diff(field, t, 2) - B_s.subs(rx, r)*sp.diff(field, t, r)
+               - Cv_s.subs(rx, r)*sp.diff(field, t) - D_s.subs(rx, r)*sp.diff(field, r, 2)
+               - Cr_s.subs(rx, r)*sp.diff(field, r))
+angular_part = sp.expand(mode_a0 - radial_part)
+# what is left may contain neither t- or r-derivatives nor r itself
+angular_only = not any(d.has(t) or d.has(r) for derivative in angular_part.atoms(sp.Derivative)
+                       for d in derivative.variables) and not angular_part.subs(field, sp.Function('g')(th)).doit().has(r)
+written = [rx**2 + 2*rx, 4*rx, 4*rx + 6, rx**2 - 2*rx, 6*rx - 6]     # as in excitation.py
+res_0 = [sp.simplify(derived - typed) for derived, typed in zip([A_s, B_s, Cv_s, D_s, Cr_s], written)]
+print("\n--- 7-0: A, B, C_v, Delta, C_r of excitation.py are those of MODE at a = 0, M = 1 ---")
+print("  residuals =", res_0, "; rest of MODE is purely angular:", angular_only,
+      " ->", "OK" if all(x == 0 for x in res_0) and angular_only else "MISMATCH")
 
 # (a) d_t -> -i w after integrating by parts from t = 0:
 #     L[d_t psi] = -psi0 - i w psi_hat,  L[d_tt psi] = -v0 + i w psi0 - w^2 psi_hat.

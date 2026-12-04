@@ -220,6 +220,12 @@ def test_ringdown_signal_is_real_for_real_data_and_sums_the_modes():
     radial = outgoing_solution(complex(frequencies[0]), 2, 30.0)[0]
     assert np.allclose(at_radius, 2 * np.real(coefficients[0] * radial
                                               * np.exp(-1j * frequencies[0] * times)))
+    # a radius inside the support of the data is rejected when r_outer is given
+    with pytest.raises(ValueError, match="inside the support"):
+        ringdown_signal(times, 2, frequencies[:1], coefficients[:1],
+                        np.conj(coefficients[:1]), radius=5.0, r_outer=20.0)
+    assert np.allclose(at_radius, ringdown_signal(times, 2, frequencies[:1], coefficients[:1],
+                                                  np.conj(coefficients[:1]), radius=30.0, r_outer=20.0))
 
 
 def test_qnm_excitation_script_agrees_with_the_evolved_run(tmp_path):
@@ -327,6 +333,16 @@ def test_overlap_checks_the_grid_and_the_data():
     half = r_grid <= 7.5
     with pytest.raises(ValueError, match="cover the support"):
         overlap(omega, 2, r_grid[half], psi0[half], slope[half], v0[half])
+    # a grid that starts inside the support: also rejected, unless the data are
+    # said to extend down to the first point
+    upper = r_grid >= 7.5
+    with pytest.raises(ValueError, match="inner edge"):
+        overlap(omega, 2, r_grid[upper], psi0[upper], slope[upper], v0[upper])
+    with pytest.raises(ValueError, match="inner edge"):
+        excitation_coefficient(omega, 2, r_grid[upper], psi0[upper], slope[upper], v0[upper])
+    partial = overlap(omega, 2, r_grid[upper], psi0[upper], slope[upper], v0[upper],
+                      check_inner_edge=False)
+    assert np.isfinite(partial) and abs(partial / reference - 1) > 1e-3
     # descending grid, wrong lengths, l < 2
     with pytest.raises(ValueError, match="ascending"):
         overlap(omega, 2, r_grid[::-1], psi0[::-1], slope[::-1], v0[::-1])

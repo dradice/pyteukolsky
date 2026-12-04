@@ -293,7 +293,7 @@ def scaled_wronskian(omega, ell, r_match=MATCHING_RADIUS):
             * (inner_value[0] * outer_slope - inner_slope[0] * outer_value))
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=256)
 def wronskian_zero_and_derivative(omega_n, ell, r_match=MATCHING_RADIUS, radius=1e-3, n_points=16):
     """The zero of p W near omega_n and d(p W)/d omega there: (zero, derivative).
 
@@ -335,14 +335,17 @@ def wronskian_derivative(omega_n, ell, r_match=MATCHING_RADIUS, radius=1e-3, n_p
     return wronskian_zero_and_derivative(complex(omega_n), ell, r_match, radius, n_points)[1]
 
 
-def overlap(omega, ell, r_grid, psi0, dpsi0_dr, v0):
+def overlap(omega, ell, r_grid, psi0, dpsi0_dr, v0, check_inner_edge=True):
     """I = int R_in weight source dr, by the trapezoidal rule on r_grid.
 
-    r_grid : real, strictly ascending, all r > 2, and covering the support of
-        the data up to its outer edge (the source must vanish at the last
-        point, otherwise part of the integral is missing). A uniform grid
-        gives the full accuracy of the trapezoidal rule for data that vanish
-        smoothly at both ends.
+    r_grid : real, strictly ascending, all r > 2, and covering the whole
+        support of the data: the source must vanish at the first and at the
+        last point, otherwise part of the integral is missing and ValueError
+        is raised. A uniform grid gives the full accuracy of the trapezoidal
+        rule for data that vanish smoothly at both ends.
+    check_inner_edge : set to False for data that extend down to the horizon,
+        where the source does not vanish at the first point (the integrand
+        still does, for Im omega > -3/4, if r_grid starts close to r = 2).
     psi0, v0 : the l-coefficients of the data on r_grid.
     dpsi0_dr : d psi0 / dr on r_grid, or None to use a second-order finite
         difference of psi0 (an analytic derivative is more accurate).
@@ -365,25 +368,31 @@ def overlap(omega, ell, r_grid, psi0, dpsi0_dr, v0):
     if largest > 0 and abs(source[-1]) > 1e-6 * largest:
         raise ValueError("the source does not vanish at the last point of r_grid: the grid "
                          "must cover the support of the data up to its outer edge")
+    if check_inner_edge and largest > 0 and abs(source[0]) > 1e-6 * largest:
+        raise ValueError("the source does not vanish at the first point of r_grid: the grid "
+                         "must cover the support of the data down to its inner edge (for "
+                         "data that extend to the horizon pass check_inner_edge=False)")
     regular, _ = regular_solution(omega, ell, r_grid)
     integrand = regular * weight(omega, r_grid) * source
     return np.sum(0.5 * (integrand[1:] + integrand[:-1]) * np.diff(r_grid))
 
 
-def excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0, r_match=MATCHING_RADIUS):
+def excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0, r_match=MATCHING_RADIUS,
+                           check_inner_edge=True):
     """C_n = i I(omega_n) / (p W)'(omega_n).
 
     omega_n must be a QNM frequency of this l to within 1e-3; the zero of p W
     near it is located and both I and (p W)' are evaluated there, so a
     frequency known to a few digits gives the same C_n. A frequency farther
-    from a zero raises ValueError. See overlap for r_grid and the data.
+    from a zero raises ValueError. See overlap for r_grid, the data and
+    check_inner_edge.
 
     The l-coefficient of the field at a radius r outside the support of the
     data contains C_n R_up(omega_n, r) exp(-i omega_n t) (and, for real data,
     the complex conjugate); the waveform r psi at large r contains
-    C_n exp(-i omega_n u)."""
+    C_n exp(-i omega_n u), with the retarded time u = t - r - 4 ln(r/2)."""
     zero, derivative = wronskian_zero_and_derivative(complex(omega_n), ell, r_match)
-    return 1j * overlap(zero, ell, r_grid, psi0, dpsi0_dr, v0) / derivative
+    return 1j * overlap(zero, ell, r_grid, psi0, dpsi0_dr, v0, check_inner_edge) / derivative
 
 
 # ----------------------------------------------------------------------
@@ -489,19 +498,29 @@ def mode_data_excitation(ells, psi_coefficients, v_coefficients, r_inner, r_oute
                 mirror_coefficients=mirror_coefficients)
 
 
-def ringdown_signal(times, ell, frequencies, coefficients, mirror_coefficients, radius=None):
+def ringdown_signal(times, ell, frequencies, coefficients, mirror_coefficients, radius=None,
+                    r_outer=None):
     """The QNM part of the l-coefficient of psi predicted by the excitation
     coefficients of one l (one row of the arrays returned by
     mode_data_excitation).
 
-    radius given: psi_l(t, radius) at a radius outside the support of the data,
+    radius given: psi_l(t, radius),
         sum_n [C_n R_up(omega_n, radius) exp(-i omega_n t) + mirror term].
+        This holds only outside the support of the data, radius > r_outer;
+        inside the support the sum is not the field. The function does not
+        know the support: pass r_outer (the outer edge of the data) to have
+        a radius inside it rejected.
     radius None: the waveform r psi_l at large r as a function of the retarded
-        time u (pass u as `times`), sum_n [C_n exp(-i omega_n u) + mirror term].
+        time u = t - r - 4 ln(r/2) (M = 1; pass u as `times`),
+        sum_n [C_n exp(-i omega_n u) + mirror term]. This definition of u
+        fixes the phase of C_n.
 
     The prompt response and the late-time tail are not part of this sum; it
     describes the signal once the whole of the data has scattered.
     """
+    if radius is not None and r_outer is not None and radius <= r_outer:
+        raise ValueError(f"radius = {radius} is inside the support of the data "
+                         f"(r_outer = {r_outer}); the sum over modes holds only outside it")
     times = np.asarray(times, dtype=float)
     signal = np.zeros(times.shape, dtype=complex)
     for omega_n, c_n, c_mirror in zip(frequencies, coefficients, mirror_coefficients):

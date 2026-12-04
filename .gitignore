@@ -26,8 +26,8 @@ dist/
 *.npy
 
 # LaTeX build files (docs/)
-*.aux
-*.log
-*.out
-*.bbl
-*.blg
+docs/*.aux
+docs/*.log
+docs/*.out
+docs/*.bbl
+docs/*.blg
