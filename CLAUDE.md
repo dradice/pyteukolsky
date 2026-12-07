@@ -19,8 +19,9 @@ file is the orientation map.
 ## Commands
 
 Plain `python`/`python3` are **not** on PATH. Always use the user's interpreter,
-which has numpy/scipy/sympy/matplotlib/pytest/numba (no CUDA GPU on this
-machine, so the 46 CUDA tests are skipped):
+which has numpy/scipy/sympy/matplotlib/pytest/numba. This machine has an
+NVIDIA GPU (RTX 2000 Ada), so the 46 CUDA tests run too; without a GPU they
+are skipped:
 
 ```bash
 ~/local/miniforge/bin/python scripts/check_equations.py   # symbolic verification — CHECK 1-2 "IDENTICAL", CHECK 3-7 "OK"

@@ -51,8 +51,11 @@ angular operator and potential reduce to the rational-in-$\mu$ forms used in the
 code (below). CHECK 4 checks the $1/r$ fall-off of $\psi_4$ extracted from
 $\psi_m$; CHECK 5 that the angular operator has eigenvalue $-(\ell-2)(\ell+3)$
 on $_{-2}Y_{\ell m}$ (used by the spectral angular grid); CHECK 6 the
-derivatives of the log-uniform radial map. **Treat this script as the source
-of truth for every coefficient.**
+derivatives of the log-uniform radial map; CHECK 7 that the $a=0$ coefficients
+used by `excitation.py` are those of the mode equation, and the
+Laplace-transformed radial equation, its source, Sturm–Liouville weight and
+horizon series built from them. **Treat this script as the source of truth for
+every coefficient.**
 
 ## Installation & requirements
 
@@ -70,6 +73,7 @@ pip install "pyteukolsky[plot]"   # matplotlib — for scripts/run_example.py
 pip install "pyteukolsky[sympy]"  # sympy>=1.18 — for scripts/check_equations.py
 pip install "pyteukolsky[dev]"    # pytest — to run the test suite
 pip install "pyteukolsky[numba]"  # numba — for backend="numba" and backend="cuda"
+pip install "pyteukolsky[qnm]"    # qnm — QNM frequencies beyond the built-in table (excitation.py)
 ```
 
 `backend="cuda"` also needs an NVIDIA GPU with a working driver and CUDA
@@ -364,7 +368,8 @@ ghost cells (`Grid.ghost_mu = 0`). Slice the interior with `Grid.interior` or
 - **Inner (excision).** Because the coordinates are horizon-penetrating and
   $r_\min<r_+$, all characteristics at the inner edge point into the hole and no
   physical boundary data is required. Inner radial ghosts are filled by
-  2nd-order extrapolation. This is only exact if every *interior* cell also
+  polynomial extrapolation in $x$ (exact for quadratics with `order=2`, quartics
+  with `order=4`). This is only exact if every *interior* cell also
   sits at $r>r_+$ (see CLAUDE.md's `rmin` gotcha); `TeukolskyRHS(...,
   one_sided_horizon=True)` makes the excision exact regardless of `rmin` by
   overriding the derivative stencil at the first interior column outside
@@ -558,7 +563,8 @@ The user-facing driver.
 `SnapshotWriter(path, grid, n_snap, ...)` streams snapshots to a disk-backed
 `.npy` file plus a metadata `.npz` (with `mu_weights` on the spectral grid);
 `SnapshotWriter.count_snapshots(...)` gives the `n_snap` an `evolve()` call
-will need.
+will need. `n_evolve_steps(t_final, dt, t0=0.0)` gives the number of RK4 steps
+`evolve()` takes at fixed `dt` (including the last, possibly shorter, step).
 
 ### Initial data (`initialdata.py`)
 
@@ -577,7 +583,7 @@ will need.
   $W(r)\sum_k c_k T_k(x)$ and its $r$-derivative, with
   $x = 2(r-r_\mathrm{in})/(r_\mathrm{out}-r_\mathrm{in})-1$ and the smooth window
   $W = \exp(1 - 1/(1-x^2))$; zero outside $[r_\mathrm{in}, r_\mathrm{out}]$.
-- `mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer)` —
+- `mode_data(grid, ells, m, psi_coefficients, v_coefficients, r_inner, r_outer, spin=-2)` —
   $\psi = \sum_\ell W(r)\sum_k c^\psi_{\ell k}T_k(x)\,{_{-2}Y_{\ell m}}(\mu)$ and
   $v=\partial_t\psi$ likewise with $c^v_{\ell k}$; the data are rebuilt exactly
   from the coefficient arrays, shape `(len(ells), n_radial)`, real or complex
@@ -585,7 +591,7 @@ will need.
   raises if `m` is not the grid's or an $\ell$ is outside the grid's basis
   (`grid.ell`), since the grid would then hold a different function.
 - `random_mode_data(grid, ells, m, n_radial, r_inner, r_outer, decay=None,
-  ell_amplitudes=None, v_amplitude=None, covariance=None, seed=None)` —
+  ell_amplitudes=None, v_amplitude=None, covariance=None, seed=None, spin=-2)` —
   `mode_data` with real Gaussian coefficients of zero mean. By default they are
   independent, $c^\psi_{\ell k}\sim N(0,1)\,s_\ell\,e^{-k/\mathrm{decay}}$ (`decay`
   defaults to 4) and $c^v_{\ell k}$ the same times `v_amplitude` (default 1; 0 for
@@ -618,17 +624,21 @@ will need.
 
 ### QNM excitation coefficients (`excitation.py`)
 
-For $a=0$ and one $\ell$, `excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0)`
+For $a=0$ and one $\ell$, `excitation_coefficient(omega_n, ell, r_grid, psi0, dpsi0_dr, v0,
+r_match=2.3, check_inner_edge=True)`
 returns the complex amplitude $C_n$ with which the QNM of frequency $\omega_n$ appears in the
 evolution of the initial data $(\psi_0, v_0)$ (their $\ell$-coefficients on `r_grid`, which
 must cover the whole support, inner and outer edge, and lie outside $r=2$: a grid that stops
-inside the support raises; `dpsi0_dr=None` takes the derivative by
-finite differences). `omega_n` only has to be within $10^{-3}$ of the QNM frequency: the
+inside the support raises; pass `check_inner_edge=False` for data that extend down to the
+horizon; `dpsi0_dr=None` takes the derivative by finite differences). `r_match` is the radius
+where the Wronskian is evaluated; it loses accuracy as $e^{2|\mathrm{Im}\omega| r_{\rm match}}$,
+so keep the default close to the horizon. `omega_n` only has to be within $10^{-3}$ of the QNM frequency: the
 zero of $pW$ near it is located and used, and a frequency that is not near a zero raises. It is the residue of the radial Green's function,
 $C_n = i I(\omega_n)/(pW)'(\omega_n)$, with $I$ the overlap of the Laplace-transform source
 with the solution regular at the horizon and $pW$ the scaled Wronskian of that solution and
 the outgoing one. At a radius $r$ outside the support the field contains
-$C_n R_{\rm up}(\omega_n, r) e^{-i\omega_n t}$ (`outgoing_solution` gives $R_{\rm up}$), and
+$C_n R_{\rm up}(\omega_n, r) e^{-i\omega_n t}$ (`pyteukolsky.excitation.outgoing_solution(omega, ell, r)`
+gives $R_{\rm up}$; it is not exported at the top level), and
 the waveform $r\psi$ at large $r$ contains $C_n e^{-i\omega_n u}$, with the retarded time
 $u = t - r - 4M\ln(r/2M)$ ($t$ the ingoing Kerr-Schild time of the solver); this definition of
 $u$ fixes the phase of $C_n$. The derivation, the
@@ -638,9 +648,11 @@ numerical method and the checks are in `docs/qnm_excitation.tex` (build the PDF 
 
 For the data of `mode_data` there is a shorter way:
 - `mode_data_excitation(ells, psi_coefficients, v_coefficients, r_inner, r_outer,
-  n_overtones=3)` takes the same coefficient arrays as `mode_data` and returns
+  n_overtones=3, frequencies=None, n_points=4001)` takes the same coefficient arrays as `mode_data` and returns
   the frequencies, the coefficients $C_n$ and the coefficients of the mirror
-  modes $e^{+i\bar\omega_n t}$ for every $\ell$ and $n < $ `n_overtones`. Each
+  modes $e^{+i\bar\omega_n t}$ for every $\ell$ and $n < $ `n_overtones`.
+  `frequencies` (shape `(len(ells), n_overtones)`) replaces the built-in table, and
+  `n_points` is the number of radial points on the support for the overlap integral. Each
   $(\ell, n)$ takes about 3 s (16 evaluations of $pW$ on a circle around
   $\omega_n$, cached for later calls with the same frequency), so 3 $\ell$ with
   3 overtones take about half a minute.
@@ -651,8 +663,9 @@ For the data of `mode_data` there is a shorter way:
   the retarded time $u = t - r - 4M\ln(r/2M)$.
 - `qnm_frequency(ell, n)` gives $\omega_n$ from a built-in table ($\ell=2..8$,
   $n=0..5$), and otherwise from the optional `qnm` package
-  (`pip install "pyteukolsky[qnm]"`). `find_qnm_frequency(ell, guess)` finds a
-  zero of $pW$ near a guess with this module alone.
+  (`pip install "pyteukolsky[qnm]"`). `find_qnm_frequency(ell, guess,
+  tolerance=1e-12, max_iterations=40)` finds a zero of $pW$ near a guess with
+  this module alone (secant method).
 
 ## Validation
 
@@ -706,6 +719,12 @@ shifts $M\omega_R$ by ~0.05, out of tolerance.
   frequencies.
 - E. W. Leaver, *Proc. R. Soc. Lond. A* **402**, 285 (1985) — the
   continued-fraction method used to compute those frequencies.
+- N. Andersson, *Phys. Rev. D* **55**, 468 (1997),
+  [arXiv:gr-qc/9607064](https://arxiv.org/abs/gr-qc/9607064), and E. Berti &
+  V. Cardoso, *Phys. Rev. D* **74**, 104020 (2006),
+  [arXiv:gr-qc/0605118](https://arxiv.org/abs/gr-qc/0605118) — QNM excitation
+  from the residues of the Green's function, the approach of `excitation.py`.
+  The full bibliography of the derivation is `docs/qnm_excitation.bib`.
 
 ## Notes
 
