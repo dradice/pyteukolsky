@@ -23,7 +23,7 @@ which has numpy/scipy/sympy/matplotlib/pytest/numba (no CUDA GPU on this
 machine, so the 46 CUDA tests are skipped):
 
 ```bash
-~/local/miniforge/bin/python scripts/check_equations.py   # symbolic verification — CHECK 1-2 "IDENTICAL", CHECK 3-6 "OK"
+~/local/miniforge/bin/python scripts/check_equations.py   # symbolic verification — CHECK 1-2 "IDENTICAL", CHECK 3-7 "OK"
 ~/local/miniforge/bin/python scripts/run_example.py       # end-to-end demo (writes gitignored *.gif/*.npz/*.png)
 ~/local/miniforge/bin/python -m pytest                    # full suite
 ~/local/miniforge/bin/python -m pytest tests/test_kerr.py::test_name   # one test
@@ -32,7 +32,7 @@ machine, so the 46 CUDA tests are skipped):
 `scripts/check_equations.py` is the **source of truth for every equation**. When
 you change any coefficient or operator in the solver, update the corresponding
 `def` there and re-run it; CHECK 1 and 2 must report `IDENTICAL -> difference
-simplifies to 0`, and CHECK 3-6 must report `OK`.
+simplifies to 0`, and CHECK 3-7 must report `OK`.
 
 ## Architecture
 
@@ -45,9 +45,11 @@ re-exported from `pyteukolsky/__init__.py`.
 3. **`Evolution` (`evolve.py`)** — RK4 method-of-lines time driver, CFL timestep,
    detectors, snapshot/waveform I/O. Owns a `TeukolskyRHS`.
 
-Plus two leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`, and the
-Chebyshev x `_{-2}Y_lm` data `mode_data`, `random_mode_data`) and
-`diagnostics.py` (`project_swsh`, `fit_qnm_frequency`).
+Plus three leaf modules: `initialdata.py` (`swsh`, `gaussian_pulse`, and the
+Chebyshev x `_{-2}Y_lm` data `mode_data`, `random_mode_data`),
+`diagnostics.py` (`project_swsh`, `fit_qnm_frequency`) and `excitation.py`
+(`excitation_coefficient`: QNM amplitudes of initial data from the radial Green's
+function, a = 0; derivation in `docs/qnm_excitation.tex`, equations in CHECK 7).
 
 ### Key design decisions (the non-obvious parts)
 
@@ -167,6 +169,8 @@ CHECK 3: the angular sector reduces to the rational-in-`mu` Legendre form.
 CHECK 4: `psi_4` from `psi_m` (`psi4_kinnersley`) peels as `1/r`. CHECK 5: the
 angular operator has eigenvalue `-(l-2)(l+3)` on `_{-2}Y_lm` (spectral grid).
 CHECK 6: the log-uniform map's `drdx`, `d2rdx2` and the `drr` chain rule.
+CHECK 7: the a = 0 coefficients of `excitation.py` derived from MODE, the
+Laplace-transformed equation, its source and weight, and the horizon series.
 
 ## Working with QNM runs (gotcha)
 
